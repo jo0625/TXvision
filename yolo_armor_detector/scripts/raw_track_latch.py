@@ -258,7 +258,6 @@ def pair_lights(lights: list[dict]) -> tuple[Optional[dict], int, Counter]:
     )
     return pairs[0], len(pairs), rejections
 
-
 def extract_light_pair(
     image: np.ndarray,
     box: np.ndarray,

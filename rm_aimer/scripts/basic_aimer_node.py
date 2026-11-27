@@ -6,16 +6,20 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import signal
+import threading
 import time
 
 import rclpy
 from auto_aim_interfaces.msg import AimCommand, Target
 from geometry_msgs.msg import PointStamped, Vector3Stamped
 from rclpy.duration import Duration
-from rclpy.executors import ExternalShutdownException
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
+from rcl_interfaces.msg import SetParametersResult
 from std_msgs.msg import String
 import tf2_geometry_msgs  # Registers PointStamped conversions with tf2.
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -112,6 +116,7 @@ class BasicAimerNode(Node):
         if self.ballistics_enabled and (not self.gravity_frame or not self.muzzle_frame):
             raise ValueError("ballistics require gravity_frame and muzzle_frame")
 
+        self.add_on_set_parameters_callback(self.validate_tuning)
         self.solution_pub = (
             self.create_publisher(String, "~/solution", qos_profile_sensor_data)
             if self.declare_parameter("publish_diagnostics", False).value else None)
@@ -133,8 +138,16 @@ class BasicAimerNode(Node):
         self.get_logger().info(
             f"Aimer ({'ballistic' if self.ballistics_enabled else 'geometric'}): "
             f"{self.input_topic} -> {self.output_topic}, "
-            f"aim_frame={self.aim_frame}; serial output is not connected"
+            f"aim_frame={self.aim_frame}"
         )
+
+    def validate_tuning(self, parameters):
+        for parameter in parameters:
+            if parameter.name in ("prediction_time", "projectile_speed"):
+                value = parameter.value
+                if not math.isfinite(value) or value < 0 or (parameter.name == "projectile_speed" and value == 0):
+                    return SetParametersResult(successful=False, reason=parameter.name + "：提前量必须非负，弹速必须大于零，且均须有限")
+        return SetParametersResult(successful=True)
 
     def publish_solution(self, valid, reason, **fields):
         if self.solution_pub is None:
@@ -230,6 +243,8 @@ class BasicAimerNode(Node):
         return yaw, pitch, flight_time
 
     def target_callback(self, target: Target) -> None:
+        self.prediction_time = float(self.get_parameter("prediction_time").value)
+        self.projectile_speed = float(self.get_parameter("projectile_speed").value)
         self.solution_source_ns = (
             target.header.stamp.sec * 1_000_000_000 + target.header.stamp.nanosec)
         self.ballistic_observation = {}
@@ -292,7 +307,7 @@ class BasicAimerNode(Node):
         except (ValueError, TransformException) as exc:
             if trace:
                 trace.emit('aimer_failure', source_stamp_ns=self.stability_source, reason=str(exc))
-            self.warn_throttled(f"Cannot produce aim command: {exc}")
+            self.warn_throttled(f"无法生成瞄准指令（请检查 TF、目标位置或弹道参数）： {exc}")
             self.publish_invalid(str(exc))
             return
 
@@ -319,7 +334,7 @@ class BasicAimerNode(Node):
             return
         self.publish_invalid("target_timeout")
         self.timeout_published = True
-        self.get_logger().warning("Target timed out; published valid=false")
+        self.warn_throttled("目标数据超时，已发布无效瞄准指令；请检查检测/跟踪帧率和传输延迟")
 
     def destroy_node(self):
         if getattr(self, 'stability_trace', None):
@@ -328,21 +343,30 @@ class BasicAimerNode(Node):
 
 
 def main() -> None:
-    rclpy.init()
+    # Finish executor callbacks before shutting down their ROS context.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
+    stop_requested = threading.Event()
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, lambda _signum, _frame: stop_requested.set())
     node = None
+    executor = MultiThreadedExecutor(num_threads=2)
     try:
         node = BasicAimerNode()
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
+        executor.add_node(node)
+        while rclpy.ok() and not stop_requested.is_set():
+            executor.spin_once(timeout_sec=0.1)
+    except ExternalShutdownException:
         pass
     finally:
-        try:
-            if node is not None:
-                node.destroy_node()
-            if rclpy.ok():
-                rclpy.shutdown()
-        except (KeyboardInterrupt, ExternalShutdownException):
-            pass
+        # Humble's Executor.shutdown() does not join the thread pool or queued tasks.
+        # Stop submissions above and drain the pool while node handles remain valid.
+        executor._executor.shutdown(wait=True)
+        executor.shutdown()
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        signal.signal(signal.SIGINT, previous_sigint)
 
 
 if __name__ == "__main__":

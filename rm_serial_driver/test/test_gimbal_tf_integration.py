@@ -43,6 +43,8 @@ def test_gimbal_feedback_builds_measured_tf_chain(tmp_path):
                 str(package / "config/gimbal_tf.yaml"),
                 "-p", "muzzle_frame:=muzzle",
                 "-p", "pitch_to_muzzle_x:=0.2",
+                "-p", "pitch_to_muzzle_z:=0.0",
+                "-p", "pitch_raw_offset_rad:=0.319451511",
             ],
             env=env,
             stdin=subprocess.DEVNULL,
@@ -141,3 +143,121 @@ def test_gimbal_feedback_builds_measured_tf_chain(tmp_path):
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
+
+
+def test_sigint_during_high_rate_feedback_subscription(tmp_path):
+    log_path = tmp_path / "high_rate_shutdown.log"
+    with log_path.open("w") as log:
+        process = subprocess.Popen(
+            [sys.executable, str(PACKAGE / "scripts/gimbal_tf_broadcaster.py")],
+            env=os.environ.copy(), stdout=log, stderr=subprocess.STDOUT,
+        )
+
+    rclpy.init()
+    node = rclpy.create_node("gimbal_tf_high_rate_shutdown_test")
+    publisher = node.create_publisher(
+        GimbalFeedback, "/serial_bridge/feedback", qos_profile_sensor_data
+    )
+    received = []
+    node.create_subscription(
+        TFMessage, "/tf", lambda message: received.append(message), qos_profile_sensor_data
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while publisher.get_subscription_count() == 0 and time.monotonic() < deadline:
+            assert process.poll() is None, log_path.read_text()
+            rclpy.spin_once(node, timeout_sec=0.01)
+        assert publisher.get_subscription_count() == 1
+
+        message = GimbalFeedback()
+        message.pitch = 0.319451511
+        # Keep publishing at approximately 500 Hz through SIGINT and process exit.
+        signal_at = time.monotonic() + 0.5
+        deadline = signal_at + 10
+        signalled = False
+        while process.poll() is None and time.monotonic() < deadline:
+            message.header.stamp = node.get_clock().now().to_msg()
+            publisher.publish(message)
+            rclpy.spin_once(node, timeout_sec=0.0)
+            if not signalled and time.monotonic() >= signal_at:
+                assert received, "broadcaster did not process feedback before SIGINT"
+                process.send_signal(signal.SIGINT)
+                signalled = True
+            time.sleep(0.002)
+
+        assert signalled, log_path.read_text()
+        process.wait(timeout=1)
+        output = log_path.read_text()
+        assert process.returncode == 0, output
+        assert "Traceback" not in output
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+@pytest.mark.parametrize("active_callback", [False, True])
+def test_sigint_keeps_context_alive_until_tf_cleanup(tmp_path, active_callback):
+    ready = tmp_path / "callback_ready"
+    cleanup_ready = tmp_path / "cleanup_ready"
+    script = tmp_path / "shutdown_probe.py"
+    script.write_text("""
+from pathlib import Path
+import sys
+import time
+from rclpy.node import Node
+sys.path.insert(0, sys.argv[1])
+import gimbal_tf_broadcaster as broadcaster
+
+class Probe(Node):
+    def __init__(self):
+        super().__init__('gimbal_tf_shutdown_probe')
+        if sys.argv[3] == 'True':
+            self.timer = self.create_timer(0.01, self.callback)
+        else:
+            Path(sys.argv[2]).touch()
+
+    def callback(self):
+        self.timer.cancel()
+        Path(sys.argv[2]).touch()
+        time.sleep(0.25)
+        assert self.context.ok(), 'ROS context was shut down during callback'
+        print('callback completed with valid context', flush=True)
+
+    def destroy_node(self):
+        Path(sys.argv[4]).touch()
+        time.sleep(0.15)
+        assert self.context.ok(), 'ROS context was shut down before TF cleanup'
+        print('TF cleanup with valid context', flush=True)
+        return super().destroy_node()
+
+broadcaster.GimbalTfBroadcaster = Probe
+broadcaster.main()
+""")
+    process = subprocess.Popen(
+        [sys.executable, str(script), str(PACKAGE / "scripts"), str(ready), str(active_callback), str(cleanup_ready)],
+        env=os.environ.copy(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), "TF probe did not start"
+        time.sleep(0.05 if active_callback else 0.1)
+        process.send_signal(signal.SIGINT)
+        deadline = time.monotonic() + 10
+        while not cleanup_ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert cleanup_ready.exists(), 'probe did not enter cleanup'
+        process.send_signal(signal.SIGINT)
+        output, _ = process.communicate(timeout=10)
+        assert process.returncode == 0, output
+        if active_callback:
+            assert 'callback completed with valid context' in output
+        assert "TF cleanup with valid context" in output
+        assert "Traceback" not in output
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()

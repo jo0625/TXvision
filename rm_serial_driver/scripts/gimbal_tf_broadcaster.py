@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import math
+import signal
+import threading
 
 import rclpy
 from auto_aim_interfaces.msg import GimbalFeedback
@@ -11,6 +13,7 @@ from geometry_msgs.msg import TransformStamped
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
 from gimbal_kinematics import calibrated_pitch, quaternion_from_rpy
@@ -179,21 +182,24 @@ class GimbalTfBroadcaster(Node):
 
 
 def main() -> None:
-    rclpy.init()
+    # Request a cooperative stop without interrupting message takes or cleanup.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
+    stop_requested = threading.Event()
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, lambda _signum, _frame: stop_requested.set())
     node = None
     try:
         node = GimbalTfBroadcaster()
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
+        while rclpy.ok() and not stop_requested.is_set():
+            rclpy.spin_once(node, timeout_sec=0.1)
+    except ExternalShutdownException:
         pass
     finally:
-        try:
-            if node is not None:
-                node.destroy_node()
-            if rclpy.ok():
-                rclpy.shutdown()
-        except (KeyboardInterrupt, ExternalShutdownException):
-            pass
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        signal.signal(signal.SIGINT, previous_sigint)
 
 
 if __name__ == "__main__":

@@ -4,9 +4,12 @@
 from collections import deque
 import json
 import math
+import signal
+import threading
 import time
 
 import rclpy
+from rclpy.signals import SignalHandlerOptions
 from auto_aim_interfaces.msg import AimCommand, GimbalFeedback
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
@@ -176,18 +179,24 @@ class ControllerCommandPreview(Node):
 
 
 def main():
-    rclpy.init()
+    # Request a cooperative stop without interrupting message takes or cleanup.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
+    stop_requested = threading.Event()
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, lambda _signum, _frame: stop_requested.set())
     node = None
     try:
         node = ControllerCommandPreview()
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
+        while rclpy.ok() and not stop_requested.is_set():
+            rclpy.spin_once(node, timeout_sec=0.1)
+    except ExternalShutdownException:
         pass
     finally:
         if node is not None:
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+        signal.signal(signal.SIGINT, previous_sigint)
 
 
 if __name__ == '__main__':

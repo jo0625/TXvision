@@ -48,6 +48,8 @@ public:
 
   int tracking_thres;
   double lost_time_thres;
+  double temp_lost_match_distance_growth;  // m/s
+  double temp_lost_max_match_distance;     // m
   int change_thres;
 
   enum State {

@@ -60,7 +60,7 @@ def test_candidate_promotion_configuration_contract() -> None:
     assert candidate["debug_max_width"] == 960
     assert candidate["draw_rejected_candidates"] is False
     assert general["gray_threshold"] == 160
-    assert candidate["gray_threshold"] == 140
+    assert candidate["gray_threshold"] == 85
     assert declared_parameter_default("type_strategy") == "fixed"
     assert declared_parameter_default("draw_rejected_candidates") is True
     assert declared_parameter_default("gray_threshold") == 160

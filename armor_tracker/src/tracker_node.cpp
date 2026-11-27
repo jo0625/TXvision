@@ -65,6 +65,22 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   double max_match_distance = this->declare_parameter("tracker.max_match_distance", 0.15);
   double max_match_yaw_diff_ = this->declare_parameter("tracker.max_match_yaw_diff", 1.0);
   tracker_ = std::make_unique<Tracker>(max_match_distance, max_match_yaw_diff_);
+  tracker_->temp_lost_match_distance_growth =
+    declare_parameter("tracker.temp_lost_match_distance_growth", 2.5);
+  tracker_->temp_lost_max_match_distance =
+    declare_parameter("tracker.temp_lost_max_match_distance", 0.60);
+  if (
+    !std::isfinite(tracker_->temp_lost_match_distance_growth) ||
+    tracker_->temp_lost_match_distance_growth < 0.0) {
+    throw std::invalid_argument(
+      "tracker.temp_lost_match_distance_growth must be finite and nonnegative (m/s)");
+  }
+  if (
+    !std::isfinite(tracker_->temp_lost_max_match_distance) ||
+    tracker_->temp_lost_max_match_distance < max_match_distance) {
+    throw std::invalid_argument(
+      "tracker.temp_lost_max_match_distance must be finite and >= max_match_distance (m)");
+  }
   tracker_->tracking_thres = this->declare_parameter("tracker.tracking_thres", 5);
   tracker_->lost_time_thres = this->declare_parameter("tracker.lost_time_thres", 0.3);
   max_dt_ = this->declare_parameter("tracker.max_dt", 0.2);
@@ -138,9 +154,14 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
     double vx = x_p(1), vy = x_p(3), v_yaw = x_p(7);
     double dx = pow(pow(vx, 2) + pow(vy, 2), 0.5);
     double dy = abs(v_yaw);
-    const double position_variance = exp(-dy) * (s2qxyz_max_ - s2qxyz_min_) + s2qxyz_min_;
-    const double yaw_variance = exp(-dx) * (s2qyaw_max_ - s2qyaw_min_) + s2qyaw_min_;
-    return makeProcessNoiseMatrix(dt_, position_variance, yaw_variance, s2qr_);
+    const double xyz_max = get_parameter("ekf.sigma2_q_xyz_max").as_double();
+    const double xyz_min = get_parameter("ekf.sigma2_q_xyz_min").as_double();
+    const double yaw_max = get_parameter("ekf.sigma2_q_yaw_max").as_double();
+    const double yaw_min = get_parameter("ekf.sigma2_q_yaw_min").as_double();
+    const double position_variance = exp(-dy) * (xyz_max - xyz_min) + xyz_min;
+    const double yaw_variance = exp(-dx) * (yaw_max - yaw_min) + yaw_min;
+    return makeProcessNoiseMatrix(
+      dt_, position_variance, yaw_variance, get_parameter("ekf.sigma2_q_r").as_double());
   };
   // update_R - measurement noise covariance matrix
   r_xyz_factor = declare_parameter("ekf.r_xyz_factor", 0.05);
@@ -150,8 +171,32 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("ekf.r_xyz_min must be a finite, positive variance in m^2");
   }
   auto u_r = [this](const Eigen::VectorXd & z) {
-    return makeMeasurementNoiseMatrix(z, r_xyz_factor, r_xyz_min, r_yaw);
+    return makeMeasurementNoiseMatrix(
+      z, get_parameter("ekf.r_xyz_factor").as_double(), get_parameter("ekf.r_xyz_min").as_double(),
+      get_parameter("ekf.r_yaw").as_double());
   };
+  noise_parameter_callback_ =
+    add_on_set_parameters_callback([](const std::vector<rclcpp::Parameter> & parameters) {
+      rcl_interfaces::msg::SetParametersResult result;
+      result.successful = true;
+      for (const auto & p : parameters) {
+        const auto & name = p.get_name();
+        if (
+          name == "ekf.r_xyz_factor" || name == "ekf.r_xyz_min" || name == "ekf.r_yaw" ||
+          name == "ekf.sigma2_q_xyz_max" || name == "ekf.sigma2_q_xyz_min" ||
+          name == "ekf.sigma2_q_yaw_max" || name == "ekf.sigma2_q_yaw_min" ||
+          name == "ekf.sigma2_q_r") {
+          const double value = p.as_double();
+          const bool positive = name == "ekf.r_xyz_min" || name == "ekf.r_yaw";
+          if (!std::isfinite(value) || value < 0.0 || (positive && value == 0.0)) {
+            result.successful = false;
+            result.reason = name + "：协方差必须有限且非负，R 对角方差必须大于零";
+            break;
+          }
+        }
+      }
+      return result;
+    });
   // P - error estimate covariance matrix
   Eigen::DiagonalMatrix<double, 9> p0;
   p0.setIdentity();

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CycloneDDS>
+  <Domain>
+    <General>
+      <!-- All experiment nodes, RViz and PlotJuggler run on this computer.
+           Do not discover robots on Wi-Fi/VPN or multicast full camera images there. -->
+      <!-- Humble selects lo through ROS_LOCALHOST_ONLY=1 in the entry script. -->
+      <AllowMulticast>false</AllowMulticast>
+      <!-- Keep UDP packets below the verified WSL localhost transport limit. -->
+      <MaxMessageSize>1400B</MaxMessageSize>
+      <FragmentSize>1300B</FragmentSize>
+    </General>
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <Peers>
+        <Peer address="127.0.0.1"/>
+      </Peers>
+      <!-- Full experiment exceeds Humble's default 10 DDSI processes.
+           DDSI-RTPS reserves 250 ports/domain, with offsets 10/11 and gain 2:
+           participant indices 0..119 stay within their domain's port block. -->
+      <MaxAutoParticipantIndex>119</MaxAutoParticipantIndex>
+    </Discovery>
+    <Internal>
+      <SocketReceiveBufferSize min="8388608B" max="8388608B"/>
+    </Internal>
+  </Domain>
+</CycloneDDS>

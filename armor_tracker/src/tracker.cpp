@@ -13,6 +13,7 @@
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
 // STD
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <limits>
@@ -25,6 +26,8 @@ namespace rm_auto_aim
 Tracker::Tracker(double max_match_distance, double max_match_yaw_diff_)
 : tracking_thres(5),
   lost_time_thres(0.3),
+  temp_lost_match_distance_growth(0.0),
+  temp_lost_max_match_distance(max_match_distance),
   change_thres(20),
   tracker_state(LOST),
   tracked_id(std::string("")),
@@ -178,8 +181,15 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
     info_position_diff = min_position_diff;
     info_yaw_diff = yaw_diff;
 
+    const double effective_match_distance =
+      tracker_state == TEMP_LOST
+        ? std::min(
+            temp_lost_max_match_distance,
+            max_match_distance_ + temp_lost_match_distance_growth * (lost_duration_sec_ + dt))
+        : max_match_distance_;
+
     // Check if the distance and yaw difference of closest armor are within the threshold
-    if (min_position_diff < max_match_distance_ && yaw_diff < max_match_yaw_diff_) {
+    if (min_position_diff < effective_match_distance && yaw_diff < max_match_yaw_diff_) {
       // Matched armor found
       matched = true;
       auto p = tracked_armor.pose.position;

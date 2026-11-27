@@ -76,6 +76,8 @@ private:
   double max_dt_;
   std::unique_ptr<Tracker> tracker_;
 
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr noise_parameter_callback_;
+
   // Reset tracker service
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_tracker_srv_;
 

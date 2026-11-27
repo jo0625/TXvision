@@ -4,6 +4,8 @@ armor_tracker:
     max_armor_distance: 10.0
     tracker:
       max_match_distance: 0.15
+      temp_lost_match_distance_growth: 2.5
+      temp_lost_max_match_distance: 0.60
       max_match_yaw_diff: 1.0
       tracking_thres: 5
       # Maximum accepted interval between armor messages, in seconds. Larger gaps reset the EKF.

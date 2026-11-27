@@ -1,5 +1,9 @@
 import math
 import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -212,3 +216,67 @@ def test_ballistics_uses_offset_muzzle_and_returns_angles_in_pitched_frame():
         aimer.publisher = original_publisher
         aimer.destroy_node()
         rclpy.shutdown()
+
+
+@pytest.mark.parametrize('active_callback', [False, True])
+def test_sigint_finishes_worker_before_context_shutdown(tmp_path, active_callback):
+    ready = tmp_path / 'aimer_ready'
+    script = tmp_path / 'aimer_shutdown_probe.py'
+    script.write_text("""
+from pathlib import Path
+import sys
+import time
+from rclpy.node import Node
+from std_msgs.msg import String
+import basic_aimer_node as aimer
+
+class Probe(Node):
+    def __init__(self):
+        super().__init__('aimer_shutdown_probe')
+        self.publisher = self.create_publisher(String, '/shutdown_probe', 1)
+        if sys.argv[2] == 'True':
+            self.timer = self.create_timer(0.01, self.callback)
+        else:
+            Path(sys.argv[1]).touch()
+
+    def callback(self):
+        self.timer.cancel()
+        # Queue more work than the two workers can run at once.
+        for _ in range(3):
+            self.executor.create_task(self.delayed_publish)
+        Path(sys.argv[1]).touch()
+        time.sleep(0.25)
+
+    def delayed_publish(self):
+        time.sleep(0.25)
+        self.publisher.publish(String(data='callback finished'))
+        print('worker published with valid context', flush=True)
+
+    def destroy_node(self):
+        assert self.context.ok(), 'ROS context was shut down before worker cleanup'
+        print('node cleanup with valid context', flush=True)
+        return super().destroy_node()
+
+aimer.BasicAimerNode = Probe
+aimer.main()
+""")
+    process = subprocess.Popen([sys.executable, str(script), str(ready), str(active_callback)],
+                               env=os.environ.copy(), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), 'aimer probe did not start'
+        process.send_signal(signal.SIGINT)
+        output, _ = process.communicate(timeout=5)
+        assert process.returncode == 0, output
+        assert 'node cleanup with valid context' in output
+        if active_callback:
+            assert output.count('worker published with valid context') == 3, output
+        assert 'Traceback' not in output
+        assert 'exception was never retrieved' not in output
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()

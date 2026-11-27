@@ -17,6 +17,16 @@ install(
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(
+    test_offline_gray_threshold_sweep
+    test/test_offline_gray_threshold_sweep.py
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  ament_add_pytest_test(
+    test_detector_shutdown
+    test/test_detector_shutdown.py
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  ament_add_pytest_test(
     test_async_debug_image
     test/test_async_debug_image.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}

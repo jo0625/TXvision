@@ -11,6 +11,9 @@ from __future__ import annotations
 import array
 import math
 import os
+import signal
+import sys
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -25,6 +28,7 @@ from geometry_msgs.msg import Point
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
@@ -244,12 +248,13 @@ class YoloArmorNode(Node):
 
         model_file = resolve_model_path(self.model_path)
         if not model_file.is_file():
-            raise FileNotFoundError(f"YOLO model does not exist: {model_file}")
+            raise FileNotFoundError(f"YOLO 模型文件不存在：{model_file}")
         try:
             from ultralytics import YOLO
         except ImportError as exc:
             raise RuntimeError(
-                "ultralytics is unavailable; activate the project's .venv before launching"
+                "无法导入 ultralytics；请使用安装了该依赖的虚拟环境解释器启动检测节点。"
+                f"当前解释器：{sys.executable}"
             ) from exc
 
         self.get_logger().info(f"Loading YOLO model: {model_file}")
@@ -921,18 +926,24 @@ class YoloArmorNode(Node):
 
 
 def main() -> None:
-    rclpy.init()
+    # Request a cooperative stop without interrupting message takes or cleanup.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
+    stop_requested = threading.Event()
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, lambda _signum, _frame: stop_requested.set())
     node = None
     try:
         node = YoloArmorNode()
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
+        while rclpy.ok() and not stop_requested.is_set():
+            rclpy.spin_once(node, timeout_sec=0.1)
+    except ExternalShutdownException:
         pass
     finally:
         if node is not None:
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+        signal.signal(signal.SIGINT, previous_sigint)
 
 
 if __name__ == "__main__":

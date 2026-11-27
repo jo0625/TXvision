@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import json
+import signal
+import threading
 import time
 
 import rclpy
+from rclpy.signals import SignalHandlerOptions
 from auto_aim_interfaces.msg import AimCommand, GimbalFeedback
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
@@ -163,7 +166,7 @@ class SerialBridgeNode(Node):
                     exclusive=True,
                 )
         except (serial.SerialException, OSError) as exc:
-            self.get_logger().warning(f"Cannot open {self.port_name}: {exc}")
+            self.get_logger().warning(f"无法打开串口 {self.port_name}，请检查设备名、串口权限及占用进程：{exc}")
             self.publish_state("connected", False)
             return
         self.parser = FeedbackParser()
@@ -173,7 +176,7 @@ class SerialBridgeNode(Node):
         self.command_gate.invalidate()
         self.last_feedback_at = float("-inf")
         self.publish_state("connected", True)
-        self.get_logger().info(f"Opened {self.port_name}")
+        self.get_logger().info(f"串口已打开：{self.port_name}")
 
     def close_serial(self, reason: str) -> None:
         trace = getattr(self, "latency_trace", None)
@@ -195,7 +198,7 @@ class SerialBridgeNode(Node):
         self.publish_state("connected", False)
         self.publish_state("feedback_alive", False)
         self.publish_state("command_active", False)
-        self.get_logger().error(f"Serial connection closed: {reason}")
+        self.get_logger().error(f"串口连接已断开，将按配置重连：{reason}")
 
     def service_duplex_writes(self) -> None:
         if self.transport != "windows_duplex" or self.receive_only or self.port is None:
@@ -276,7 +279,12 @@ class SerialBridgeNode(Node):
         elif time.monotonic() - self.last_pose_warning > 2.0:
             self.last_pose_warning = time.monotonic()
             self.get_logger().warning(
-                "Feedback quaternion is non-finite or not unit length; IMU message suppressed"
+                "反馈姿态含非有限数值或四元数不是单位长度；"
+                "未发布 IMU 消息："
+                f"sequence={frame.sequence}, mcu_timestamp_ms={frame.mcu_timestamp_ms}, "
+                f"quaternion_wxyz={frame.quaternion_wxyz}, "
+                f"quaternion_norm={frame.quaternion_norm:.9g}, "
+                f"yaw={frame.yaw!r}, pitch={frame.pitch!r}, mode={frame.mode}"
             )
 
     def revoke_fire_permission(self, reason):
@@ -336,7 +344,7 @@ class SerialBridgeNode(Node):
                 self.port.cancel_pending_write()
             self.publish_state("command_active", False)
             if message.valid:
-                self.get_logger().error("Rejected non-finite aim command")
+                self.get_logger().error("拒绝发送非有限数值的瞄准角")
 
     def write_command(self) -> None:
         if self.receive_only:
@@ -469,21 +477,24 @@ class SerialBridgeNode(Node):
 
 
 def main() -> None:
-    rclpy.init()
+    # Request a cooperative stop without interrupting message takes or cleanup.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
+    stop_requested = threading.Event()
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, lambda _signum, _frame: stop_requested.set())
     node = None
     try:
         node = SerialBridgeNode()
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
+        while rclpy.ok() and not stop_requested.is_set():
+            rclpy.spin_once(node, timeout_sec=0.1)
+    except ExternalShutdownException:
         pass
     finally:
-        try:
-            if node is not None:
-                node.destroy_node()
-            if rclpy.ok():
-                rclpy.shutdown()
-        except (KeyboardInterrupt, ExternalShutdownException):
-            pass
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        signal.signal(signal.SIGINT, previous_sigint)
 
 
 if __name__ == "__main__":

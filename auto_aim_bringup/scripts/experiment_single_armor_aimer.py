@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Reuse the command-line single-plate aimer and its dedicated TF receiver."""
+import math
+import os
+from pathlib import Path
+import sys
+
+import rclpy
+from rcl_interfaces.msg import SetParametersResult
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
+from rclpy.signals import SignalHandlerOptions
+
+
+def make_aimer_class(template):
+    # Separate processes allow the baseline snapshot to own its module imports.
+    sys.path.insert(0, str(template))
+    from aimer_validation import node_class
+
+    baseline_aimer = node_class(None, topology='dedicated')
+
+    class ExperimentSingleArmorAimer(baseline_aimer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.add_on_set_parameters_callback(self.validate_tuning)
+            self.get_logger().info('已加载命令行单装甲板瞄准算法；TF 独立线程接收。')
+
+        def validate_tuning(self, parameters):
+            for parameter in parameters:
+                if parameter.name in ('prediction_time', 'projectile_speed'):
+                    value = parameter.value
+                    if (not math.isfinite(value) or value < 0
+                            or (parameter.name == 'projectile_speed' and value == 0)):
+                        return SetParametersResult(
+                            successful=False, reason='提前量必须非负，弹速必须大于零，且均须有限')
+            return SetParametersResult(successful=True)
+
+        def target_callback(self, target):
+            self.prediction_time = float(self.get_parameter('prediction_time').value)
+            self.projectile_speed = float(self.get_parameter('projectile_speed').value)
+            return super().target_callback(target)
+
+        def warn_throttled(self, message):
+            return super().warn_throttled('单装甲板瞄准解算提示：' + message)
+
+    return ExperimentSingleArmorAimer
+
+
+def main():
+    template = Path(os.environ['EXPERIMENT_SINGLE_ARMOR_TEMPLATE'])
+    aimer_class = make_aimer_class(template)
+    rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
+    executor = SingleThreadedExecutor()
+    node = None
+    try:
+        node = aimer_class()
+        executor.add_node(node)
+        while rclpy.ok():
+            executor.spin_once(timeout_sec=0.1)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        executor.shutdown()
+        if node is not None:
+            # The baseline class joins its dedicated TF executor before cleanup.
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,60 @@
+experiment:
+  ros__parameters:
+    start_camera: true
+    start_detector: true
+    start_tracker: true
+    start_aimer: true
+    start_motion: false
+    start_rviz: false
+    start_plotjuggler: false
+    detector_python: ../.venv/bin/python
+    model_path: deployment/yolo_v8_gray140_candidate_20260826/model.pt
+    camera_params: hik_camera/config/camera_params.yaml
+    detector_params: auto_aim_bringup/params/yolo_detector_params_v8_frozen_candidate.yaml
+    single_armor_template: ../outputs/single_armor_test_20261113/rm_auto_aim/tools/single_armor_test
+serial_bridge:
+  ros__parameters:
+    port: /dev/ttyACM0
+    baud: 115200
+    transport: serial
+    receive_only: false
+    command_rate: 200.0
+    command_timeout: 0.1
+    feedback_timeout: 0.2
+    require_fire_permission: false
+    publish_diagnostics: true
+    latency_protocol: legacy
+armor_tracker:
+  ros__parameters:
+    target_frame: odom
+    max_armor_distance: 10.0
+    tracker:
+      motion_model: single_armor
+      max_match_distance: 0.15
+      temp_lost_match_distance_growth: 2.5
+      temp_lost_max_match_distance: 0.60
+      max_match_yaw_diff: 1.0
+      tracking_thres: 5
+      lost_time_thres: 0.3
+    ekf:
+      sigma2_q_xyz_max: 0.2
+      sigma2_q_xyz_min: 0.05
+      sigma2_q_yaw_max: 10.0
+      sigma2_q_yaw_min: 5.0
+      sigma2_q_r: 80.0
+      r_xyz_factor: 0.0
+      r_xyz_min: 1.0e-06
+      r_yaw: 5.0e-05
+aimer:
+  ros__parameters:
+    aim_frame: pitch_joint
+    prediction_time: 0.0
+    projectile_speed: 14.7
+    ballistics_enabled: true
+    publish_diagnostics: true
+experiment_telemetry:
+  ros__parameters:
+    observation_timeout: 1.0
+hik_camera:
+  ros__parameters:
+    frame_rate: 240.0

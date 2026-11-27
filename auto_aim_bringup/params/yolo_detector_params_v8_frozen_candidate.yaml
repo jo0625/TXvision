@@ -32,4 +32,5 @@ yolo_armor_detector:
     min_pnp_distance: 0.1
     max_pnp_distance: 10.0
     diagnostics_period: 30
-    gray_threshold: 140
+    # 11.16 拖影灯条提取测试：原基线 140；本轮只降低灯条提取阈值。
+    gray_threshold: 95

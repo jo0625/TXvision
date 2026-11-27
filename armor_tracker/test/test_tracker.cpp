@@ -110,6 +110,14 @@ protected:
     ASSERT_EQ(tracker_.tracker_state, Tracker::TRACKING);
   }
 
+  void configureTempLostMatching()
+  {
+    tracker_ = Tracker(0.15, 1.0);
+    SetUp();
+    tracker_.temp_lost_match_distance_growth = 2.5;
+    tracker_.temp_lost_max_match_distance = 0.60;
+  }
+
   std::shared_ptr<double> dt_ = std::make_shared<double>(0.05);
   Tracker tracker_{0.5, 1.0};
 };
@@ -168,6 +176,64 @@ TEST_F(TrackerTest, RecoveryClearsAccumulatedLostDuration)
 
   update(makeArmors(), 0.05);
   EXPECT_EQ(tracker_.tracker_state, Tracker::TEMP_LOST);
+}
+
+TEST_F(TrackerTest, TempLostExpandsMatchDistanceUsingCurrentFrameDuration)
+{
+  // Four empty frames plus the recovery frame give a 0.40 m association threshold.
+  // The 0.39/0.41 m cases distinguish this from omitting dt (0.35 m).
+  for (double residual : {0.22, 0.39, 0.41}) {
+    SCOPED_TRACE(residual);
+    configureTempLostMatching();
+    enterTracking();
+    for (int frame = 0; frame < 4; ++frame) {
+      update(makeArmors(), 0.02);
+      ASSERT_EQ(tracker_.tracker_state, Tracker::TEMP_LOST);
+    }
+
+    update(makeArmors({makeArmor(1.0 + residual, 0.0, 0.2, 0.0)}), 0.02);
+
+    EXPECT_NEAR(tracker_.info_position_diff, residual, 1e-12);
+    EXPECT_EQ(tracker_.tracker_state, residual < 0.40 ? Tracker::TRACKING : Tracker::TEMP_LOST);
+    EXPECT_TRUE(tracker_.target_state.allFinite());
+    if (residual < 0.40) {
+      EXPECT_NEAR(tracker_.measurement(0), 1.0 + residual, 1e-12);
+    }
+  }
+}
+
+TEST_F(TrackerTest, TrackingKeepsBaseMatchDistanceWithGrowthEnabled)
+{
+  configureTempLostMatching();
+  enterTracking();
+
+  update(makeArmors({makeArmor(1.22, 0.0, 0.2, 0.0)}), 0.02);
+
+  EXPECT_NEAR(tracker_.info_position_diff, 0.22, 1e-12);
+  EXPECT_EQ(tracker_.tracker_state, Tracker::TEMP_LOST);
+  EXPECT_TRUE(tracker_.target_state.allFinite());
+}
+
+TEST_F(TrackerTest, TempLostCapsMatchDistanceAndExpiresWithRejectedCandidates)
+{
+  configureTempLostMatching();
+  tracker_.lost_time_thres = 0.29;
+  enterTracking();
+  for (int frame = 0; frame < 4; ++frame) {
+    update(makeArmors(), 0.02);
+    ASSERT_EQ(tracker_.tracker_state, Tracker::TEMP_LOST);
+  }
+
+  // At 0.26 s the uncapped threshold is 0.80 m, so rejection requires the 0.60 m cap.
+  const auto distant = makeArmors({makeArmor(1.75, 0.0, 0.2, 0.0)});
+  for (int frame = 5; frame <= 14; ++frame) {
+    update(distant, 0.02);
+    EXPECT_NEAR(tracker_.info_position_diff, 0.75, 1e-12);
+    ASSERT_EQ(tracker_.tracker_state, Tracker::TEMP_LOST) << "frame=" << frame;
+    EXPECT_TRUE(tracker_.target_state.allFinite());
+  }
+  update(distant, 0.02);  // 0.30 s exceeds lost_time_thres.
+  EXPECT_EQ(tracker_.tracker_state, Tracker::LOST);
 }
 
 TEST_F(TrackerTest, StationaryTargetConvergesToFiniteState)
