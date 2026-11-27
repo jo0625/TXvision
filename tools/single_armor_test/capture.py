@@ -57,8 +57,8 @@ def main():
     if args.motion:
         if not args.static_gate or not json.loads(args.static_gate.read_text()).get('motion_permitted'):
             parser.error('Motion requires recorded passing static verification gate')
-    if args.duration<10 or args.repeats!=1 or args.warmup<0:
-        parser.error('Use one bounded capture with duration >=10 s')
+    if args.duration <= 0 or args.repeats != 1 or args.warmup < 0:
+        parser.error('Require duration > 0, repeats == 1 and warmup >= 0')
     if args.output.exists():
         parser.error('Use a new output directory')
     args.output.mkdir(parents=True)

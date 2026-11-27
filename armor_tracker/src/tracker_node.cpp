@@ -71,6 +71,22 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   const bool single_armor = motion_model == "single_armor";
   tracker_ = std::make_unique<Tracker>(max_match_distance, max_match_yaw_diff_, single_armor);
   RCLCPP_INFO(get_logger(), "Tracker motion model: %s", motion_model.c_str());
+  tracker_->temp_lost_match_distance_growth =
+    declare_parameter("tracker.temp_lost_match_distance_growth", 2.5);
+  tracker_->temp_lost_max_match_distance =
+    declare_parameter("tracker.temp_lost_max_match_distance", 0.60);
+  if (
+    !std::isfinite(tracker_->temp_lost_match_distance_growth) ||
+    tracker_->temp_lost_match_distance_growth < 0.0) {
+    throw std::invalid_argument(
+      "tracker.temp_lost_match_distance_growth must be finite and nonnegative (m/s)");
+  }
+  if (
+    !std::isfinite(tracker_->temp_lost_max_match_distance) ||
+    tracker_->temp_lost_max_match_distance < max_match_distance) {
+    throw std::invalid_argument(
+      "tracker.temp_lost_max_match_distance must be finite and >= max_match_distance (m)");
+  }
   tracker_->tracking_thres = this->declare_parameter("tracker.tracking_thres", 5);
   tracker_->lost_time_thres = this->declare_parameter("tracker.lost_time_thres", 0.3);
   max_dt_ = this->declare_parameter("tracker.max_dt", 0.2);

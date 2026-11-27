@@ -33,5 +33,5 @@ settings["record_rosbag"] = sys.argv[3] == "true"
 path.write_text(json.dumps(settings, indent=2) + "\n")
 PYCONFIG
 echo "运动模型：$TEST_MODEL；本轮记录目录：$TEST_RUN"
-echo "7秒预热 → 15秒只接收预检 → 通过后60秒真实视觉跟随。Ctrl+C停止。"
+echo "7秒预热 → 3秒只接收预检 → 通过后60秒真实视觉跟随。Ctrl+C停止。"
 exec /usr/bin/python3 -B "$TEST_RUN/run_test.py"

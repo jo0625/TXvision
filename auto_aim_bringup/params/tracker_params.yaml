@@ -5,6 +5,8 @@ armor_tracker:
     tracker:
       motion_model: single_armor
       max_match_distance: 0.15
+      temp_lost_match_distance_growth: 2.5
+      temp_lost_max_match_distance: 0.60
       max_match_yaw_diff: 1.0
       tracking_thres: 5
       lost_time_thres: 0.3

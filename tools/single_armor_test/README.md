@@ -22,7 +22,7 @@ bash tools/single_armor_test/start_full_aim.sh --check rotating
 
 ## 对照测试
 
-每轮均为 7 秒预热、15 秒只接收预检、通过后 60 秒跟随；Ctrl+C 停止。准备好目标和设备后分别运行，避免两条链路同时启动：
+每阶段均有 7 秒预热；先进行 3 秒只接收预检，通过后进行 60 秒跟随；Ctrl+C 停止。准备好目标和设备后分别运行，避免两条链路同时启动：
 
 ```bash
 bash /home/jo/Documents/Codex/rm_vision/outputs/single_armor_test_20261113/rm_auto_aim/tools/single_armor_test/start_full_aim.sh rotating

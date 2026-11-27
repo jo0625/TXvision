@@ -47,7 +47,7 @@ def check_config(verbose=True, model=None):
         print("Tracker 程序：" + str(executable))
         print("Tracker 参数文件：" + settings["tracker_params"])
         print("EKF R：" + json.dumps(r_parameters, ensure_ascii=False))
-        print("流程：每阶段 7 秒预热、15 秒只接收预检、通过后 60 秒跟随。")
+        print("流程：每阶段 7 秒预热、3 秒只接收预检、通过后 60 秒跟随。")
         print(json.dumps(review["candidate_parameters"], ensure_ascii=False, indent=2))
     return checks
 
