@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 TEST_TEMPLATE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-TEST_MODEL=single_armor
+TEST_MODEL=rotating
 TEST_CHECK=false
 TEST_RECORD_ROSBAG=true
 for arg in "$@"; do
@@ -9,7 +9,7 @@ for arg in "$@"; do
     single_armor|rotating) TEST_MODEL="$arg" ;;
     --check) TEST_CHECK=true ;;
     --no-bag) TEST_RECORD_ROSBAG=false ;;
-    *) echo "Usage: bash $0 [--check] [--no-bag] [single_armor|rotating]" >&2; exit 2 ;;
+    *) echo "Usage: bash $0 [--check] [--no-bag] [rotating|single_armor]" >&2; exit 2 ;;
   esac
 done
 /usr/bin/python3 -B "$TEST_TEMPLATE/check_config.py" --model "$TEST_MODEL"

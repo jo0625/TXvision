@@ -55,5 +55,5 @@ def check_config(verbose=True, model=None):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", choices=("single_armor", "rotating"), default="single_armor")
+    parser.add_argument("--model", choices=("single_armor", "rotating"), default="rotating")
     check_config(model=parser.parse_args().model)

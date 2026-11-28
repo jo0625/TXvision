@@ -29,7 +29,7 @@ bash /home/jo/Documents/Codex/rm_vision/outputs/single_armor_test_20261113/rm_au
 bash /home/jo/Documents/Codex/rm_vision/outputs/single_armor_test_20261113/rm_auto_aim/tools/single_armor_test/start_full_aim.sh single_armor
 ```
 
-不传模型参数时默认 single_armor。建议同一距离、同一块可见装甲板，重复静止、匀速左右移动、反向动作，并交替测试两种模式。单板模型用于当前可见板的平移对照，不具备整车旋转和遮挡换板预测能力；多块同 ID 板仍可能发生空间关联切换。
+不传模型参数时默认 rotating（整车旋转模型），显式传入 single_armor 可切换单板对照。建议同一距离、同一目标条件下交替测试两种模式。单板模型用于当前可见板的平移对照，不具备整车旋转和遮挡换板预测能力；多块同 ID 板仍可能发生空间关联切换。
 
 记录位于 `../runs/`，目录名含模型。`pipeline.csv` 保存装甲数量、位置、速度、半径、tracking 和指令；`tracker.csv` 保存状态和回调时间；`aimer.csv` 保存瞄准解；配置快照和 `tracker_identity_*.json` 记录实际参数与库。确认单板输出始终为一块、零半径。对照顿挫时刻的位置/速度突变、tracking 变化、有效指令间隔和反馈，不能只比较主观感受。仅单板改善说明整车建模/姿态关联路径值得进一步定位，不能据此断言具体根因。
 
