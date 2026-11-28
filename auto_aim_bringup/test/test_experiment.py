@@ -473,7 +473,7 @@ def test_console_save_persists_rotating_model_and_ekf_parameters(tmp_path):
     assert console_mod.get_value(saved, 'armor_tracker', 'ekf.sigma2_q_r') == pytest.approx(60.0)
     assert console_mod.get_value(saved, 'armor_tracker', 'ekf.r_yaw') == pytest.approx(1e-4)
 
-    values['armor_tracker', 'ekf.sigma2_q_yaw_max'] = '3.0'
+    values['armor_tracker', 'ekf.sigma2_q_yaw_max'] = '2.0'
     assert panel.save() is False
     assert any('ekf.sigma2_q_yaw_max 必须 >= ekf.sigma2_q_yaw_min' in msg for msg in logs)
 

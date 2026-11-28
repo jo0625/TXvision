@@ -26,6 +26,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from aimer_geometry import (
     Point3,
+    RotatingPlateSelector,
     geometric_angles,
     reconstruct_armor_points,
     select_closest_forward_point,
@@ -56,6 +57,20 @@ class BasicAimerNode(Node):
         self.tf_timeout = float(self.declare_parameter("tf_timeout", 0.02).value)
         self.prediction_time = float(
             self.declare_parameter("prediction_time", 0.0).value
+        )
+        self.switch_hysteresis_deg = float(
+            self.declare_parameter("switch_hysteresis_deg", 14.0).value
+        )
+        self.switch_upstream_bias_deg = float(
+            self.declare_parameter("switch_upstream_bias_deg", 11.5).value
+        )
+        self.max_track_phase_deg = float(
+            self.declare_parameter("max_track_phase_deg", 32.0).value
+        )
+        self.plate_selector = RotatingPlateSelector(
+            switch_hysteresis_rad=math.radians(self.switch_hysteresis_deg),
+            switch_upstream_bias_rad=math.radians(self.switch_upstream_bias_deg),
+            max_track_phase_rad=math.radians(self.max_track_phase_deg),
         )
         self.minimum_forward = float(
             self.declare_parameter("minimum_forward", 0.05).value
@@ -168,6 +183,7 @@ class BasicAimerNode(Node):
         self.solution_pub.publish(String(data=json.dumps(payload, allow_nan=False)))
 
     def publish_invalid(self, reason="invalid_target") -> None:
+        self.plate_selector.reset()
         trace = getattr(self, 'stability_trace', None)
         if trace:
             trace.emit('aimer_invalid', source_stamp_ns=self.stability_source)
@@ -200,6 +216,16 @@ class BasicAimerNode(Node):
         return Point3(
             transformed.point.x, transformed.point.y, transformed.point.z
         )
+
+    def aim_origin(self, target: Target) -> Point3:
+        if not target.header.frame_id:
+            raise ValueError("target frame_id is empty")
+        if target.header.frame_id == self.aim_frame:
+            return Point3(0.0, 0.0, 0.0)
+        stamped = PointStamped()
+        stamped.header.stamp = target.header.stamp
+        stamped.header.frame_id = self.aim_frame
+        return self.transform_point(Point3(0.0, 0.0, 0.0), stamped, target.header.frame_id)
 
     def muzzle_origin(self, target: Target) -> Point3:
         stamped = PointStamped()
@@ -261,33 +287,46 @@ class BasicAimerNode(Node):
             return
         try:
             muzzle = self.muzzle_origin(target) if self.ballistics_enabled else None
+            origin = (
+                muzzle
+                if (muzzle is not None and target.header.frame_id == self.gravity_frame)
+                else self.aim_origin(target)
+            )
+            stamp_s = target.header.stamp.sec + target.header.stamp.nanosec * 1e-9
             flight_time = 0.0
             for iteration in range(10 if self.ballistics_enabled else 1):
-                candidates = reconstruct_armor_points(
-                    Point3(target.position.x, target.position.y, target.position.z),
-                    Point3(target.velocity.x, target.velocity.y, target.velocity.z),
-                    target.yaw,
-                    target.v_yaw,
-                    target.armors_num,
-                    target.radius_1,
-                    target.radius_2,
-                    target.dz,
-                    self.prediction_time + flight_time,
+                candidates, world_aim_point, selected_index, selected_armor_yaw = (
+                    self.plate_selector.select(
+                        Point3(target.position.x, target.position.y, target.position.z),
+                        Point3(target.velocity.x, target.velocity.y, target.velocity.z),
+                        target.yaw,
+                        target.v_yaw,
+                        target.armors_num,
+                        target.radius_1,
+                        target.radius_2,
+                        target.dz,
+                        self.prediction_time + flight_time,
+                        origin,
+                        target.id,
+                        target.header.frame_id,
+                        stamp_s,
+                    )
                 )
                 transformed = [
                     self.transform_point(point, target, self.aim_frame)
                     for point in candidates
                 ]
                 aim_point = select_closest_forward_point(
-                    transformed, self.minimum_forward, self.minimum_distance
+                    [self.transform_point(world_aim_point, target, self.aim_frame)],
+                    self.minimum_forward,
+                    self.minimum_distance,
                 )
-                selected_index = transformed.index(aim_point)
                 if not self.ballistics_enabled:
                     yaw, pitch = geometric_angles(aim_point)
                     flight_time = None
                     break
                 yaw, pitch, next_flight_time = self.ballistic_angles(
-                    candidates[selected_index], target, muzzle
+                    world_aim_point, target, muzzle
                 )
                 if abs(next_flight_time - flight_time) < 0.001:
                     flight_time = next_flight_time
@@ -295,6 +334,9 @@ class BasicAimerNode(Node):
                 flight_time = next_flight_time
             else:
                 raise ValueError("ballistic flight time did not converge")
+            self.plate_selector.commit(
+                target.id, target.header.frame_id, stamp_s, selected_armor_yaw
+            )
             if trace:
                 trace.emit('aimer_solution', source_stamp_ns=self.stability_source,
                     target_id=target.id, frame_id=self.aim_frame,

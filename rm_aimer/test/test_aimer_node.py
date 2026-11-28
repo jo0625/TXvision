@@ -280,3 +280,51 @@ aimer.main()
         if process.poll() is None:
             process.kill()
             process.communicate()
+
+
+def test_hysteresis_selector_prevents_boundary_chatter_and_survives_armor_jump():
+    from aimer_geometry import RotatingPlateSelector
+
+    selector = RotatingPlateSelector()
+    center = Point3(2.0, 0.0, 0.1)
+    zero_v = Point3(0.0, 0.0, 0.0)
+    origin = Point3(0.0, 0.0, 0.0)
+
+    # Lock onto plate 0 near +30 deg, then jitter +/-2 deg around the handoff boundary.
+    yaws = [math.radians(28.0), math.radians(34.0), math.radians(32.5), math.radians(35.0)]
+    selected_yaws = []
+    for idx, yaw in enumerate(yaws):
+        t = 10.0 + idx * 0.01
+        _, aim_pt, _, sel_yaw = selector.select(
+            center, zero_v, yaw, 2.0, 4, 0.26, 0.26, 0.0, 0.0, origin, "armor", "odom", t
+        )
+        selector.commit("armor", "odom", t, sel_yaw)
+        selected_yaws.append(sel_yaw)
+        # Front-window clamp bounds lateral excursion to +/-32 deg on the 0.26 m circle.
+        assert abs(aim_pt.y) <= 0.26 * math.sin(math.radians(32.0)) + 1e-9
+
+    # No back-and-forth chatter between adjacent plates across the jittery frames.
+    assert all(abs(b - a) < 0.2 for a, b in zip(selected_yaws, selected_yaws[1:]))
+
+    # Simulate tracker handleArmorJump shifting target.yaw by -90 deg while tracking continues.
+    _, aim_before, _, yaw_before = selector.select(
+        center, zero_v, math.radians(10.0), 2.0, 4, 0.26, 0.26, 0.0, 0.0, origin, "armor", "odom", 11.0
+    )
+    selector.commit("armor", "odom", 11.0, yaw_before)
+    _, aim_after, _, _ = selector.select(
+        center,
+        zero_v,
+        math.radians(10.0) - math.pi / 2.0 + 2.0 * 0.01,
+        2.0,
+        4,
+        0.26,
+        0.26,
+        0.0,
+        0.0,
+        origin,
+        "armor",
+        "odom",
+        11.01,
+    )
+    assert abs(aim_after.y - aim_before.y) < 0.01
+
