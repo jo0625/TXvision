@@ -44,8 +44,14 @@ def _start(context):
     def enabled(key):
         return options[key] and not serial_only
 
+    motion_model = params('armor_tracker')['tracker'].get('motion_model', 'rotating')
+    tracker_params_base = (
+        baseline['tracker_params_rotating']
+        if motion_model == 'rotating'
+        else baseline['tracker_params']
+    )
     actions = [LogInfo(msg=(
-        f"使用命令行单装甲板基线：{template}；Tracker={tracker_root}；"
+        f"使用实验基线：{template}；运动模型={motion_model}；Tracker={tracker_root}；"
         f"TF={baseline['tf_params']}；串口 {params('serial_bridge')['command_rate']} Hz；"
         f"相机请求 {params('hik_camera')['frame_rate']} FPS"))]
 
@@ -78,7 +84,7 @@ def _start(context):
             prefix=[shlex.quote(path('detector_python'))])
     if enabled('start_tracker'):
         add(None, str(tracker_root / 'install/armor_tracker/lib/armor_tracker/armor_tracker_node'),
-            'armor_tracker', [baseline['tracker_params'], params('armor_tracker')],
+            'armor_tracker', [tracker_params_base, params('armor_tracker')],
             remappings=[('/tracker/target', '/tracker/raw_target')],
             additional_env={'LD_LIBRARY_PATH': str(tracker_root / 'install/armor_tracker/lib')
                             + os.pathsep + os.environ.get('LD_LIBRARY_PATH', '')})

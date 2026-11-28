@@ -245,14 +245,17 @@ def test_direct_launch_with_pty_feedback_angles_and_tuning(tmp_path, serial_only
         observed = channels['wire_target'][-1]
         assert packed == pytest.approx((observed.yaw, observed.pitch), abs=1e-5)
         active = [target for target in tracked if target.tracking]
-        assert active and all(target.armors_num == 1 for target in active)
-        assert active[-1].position.x == pytest.approx(3.0, abs=1e-5)
-        assert active[-1].radius_1 == active[-1].radius_2 == 0.0
+        assert active and all(target.armors_num == 4 for target in active)
+        assert active[-1].radius_1 == pytest.approx(0.2, abs=1e-5)
+        assert active[-1].radius_2 == pytest.approx(0.2, abs=1e-5)
+        assert active[-1].position.x - active[-1].radius_1 == pytest.approx(3.0, abs=1e-5)
         assert client.services_are_ready()
-        future = client.get_parameters(['ekf.r_xyz_min', 'ekf.sigma2_q_xyz_max'])
+        future = client.get_parameters([
+            'ekf.r_xyz_min', 'ekf.sigma2_q_xyz_max', 'ekf.r_yaw', 'ekf.sigma2_q_yaw_max'])
         while not future.done():
             pump(0.02)
-        assert [v.double_value for v in future.result().values] == pytest.approx([1e-6, 0.1])
+        assert [v.double_value for v in future.result().values] == pytest.approx(
+            [1e-6, 0.1, 5e-5, 10.0])
         aimer_client = ParameterClient(node, '/aimer')
         assert aimer_client.services_are_ready()
         future = aimer_client.set_parameters_atomically([Parameter('prediction_time', value=0.02)])
@@ -430,3 +433,47 @@ def test_viewer_preserves_failure_and_accepts_requested_interrupt(tmp_path, inte
         if process.poll() is None:
             process.kill()
             process.communicate()
+
+
+def test_console_save_persists_rotating_model_and_ekf_parameters(tmp_path):
+    from types import SimpleNamespace
+    import experiment_console as console_mod
+
+    source = REPOSITORY / 'auto_aim_bringup/params/experiment.yaml'
+    path = tmp_path / 'experiment.yaml'
+    path.write_text(source.read_text(encoding='utf-8'), encoding='utf-8')
+    panel = console_mod.ExperimentConsole.__new__(console_mod.ExperimentConsole)
+    panel.path = path
+    panel.config = yaml.safe_load(path.read_text(encoding='utf-8'))
+    assert console_mod.get_value(panel.config, 'armor_tracker', 'tracker.motion_model') == 'rotating'
+    panel.port = SimpleNamespace(get=lambda: '/dev/ttyACM0')
+    panel.baud = SimpleNamespace(get=lambda: '115200')
+    panel.rx_only = SimpleNamespace(get=lambda: False)
+    panel.motion_model = SimpleNamespace(get=lambda: 'rotating')
+    panel.switches = {
+        key: SimpleNamespace(get=lambda v=console_mod.get_value(panel.config, 'experiment', key): v)
+        for key, _ in console_mod.SWITCHES
+    }
+    values = {
+        (node, key): str(console_mod.get_value(panel.config, node, key))
+        for node, key, _ in console_mod.TUNING
+    }
+    values['armor_tracker', 'ekf.sigma2_q_yaw_max'] = '12.0'
+    values['armor_tracker', 'ekf.sigma2_q_r'] = '60.0'
+    values['armor_tracker', 'ekf.r_yaw'] = '0.0001'
+    panel.entries = {
+        key: SimpleNamespace(get=lambda k=key: values[k]) for key in values
+    }
+    logs = []
+    panel.append = logs.append
+    assert panel.save() is True
+    saved = yaml.safe_load(path.read_text(encoding='utf-8'))
+    assert console_mod.get_value(saved, 'armor_tracker', 'tracker.motion_model') == 'rotating'
+    assert console_mod.get_value(saved, 'armor_tracker', 'ekf.sigma2_q_yaw_max') == pytest.approx(12.0)
+    assert console_mod.get_value(saved, 'armor_tracker', 'ekf.sigma2_q_r') == pytest.approx(60.0)
+    assert console_mod.get_value(saved, 'armor_tracker', 'ekf.r_yaw') == pytest.approx(1e-4)
+
+    values['armor_tracker', 'ekf.sigma2_q_yaw_max'] = '3.0'
+    assert panel.save() is False
+    assert any('ekf.sigma2_q_yaw_max 必须 >= ekf.sigma2_q_yaw_min' in msg for msg in logs)
+

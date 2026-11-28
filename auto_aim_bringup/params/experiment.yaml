@@ -29,7 +29,7 @@ armor_tracker:
     target_frame: odom
     max_armor_distance: 10.0
     tracker:
-      motion_model: single_armor
+      motion_model: rotating
       max_match_distance: 0.15
       temp_lost_match_distance_growth: 2.5
       temp_lost_max_match_distance: 0.60
@@ -37,7 +37,7 @@ armor_tracker:
       tracking_thres: 5
       lost_time_thres: 0.3
     ekf:
-      sigma2_q_xyz_max: 0.2
+      sigma2_q_xyz_max: 0.1
       sigma2_q_xyz_min: 0.05
       sigma2_q_yaw_max: 10.0
       sigma2_q_yaw_min: 5.0

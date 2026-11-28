@@ -1,6 +1,6 @@
-# 单装甲板实验面板
+# 自瞄实验面板（默认整车旋转模型）
 
-面板复用你指定的 start_full_aim.sh single_armor 的计算链路与默认参数。
+面板复用 start_full_aim.sh 的计算链路，当前分支默认使用 `rotating`（9 维整车旋转 EKF，4 块装甲板 `NORMAL_4`），也可在面板顶部切换 `single_armor` 对照。
 
 ~~~bash
 cd /home/jo/Documents/Codex/rm_vision/rm_auto_aim
@@ -27,7 +27,7 @@ cd /home/jo/Documents/Codex/rm_vision/rm_auto_aim
 
 params/experiment.yaml 的 single_armor_template 指向原命令行脚本目录，启动时读取 runtime_paths.json：
 
-- Tracker 直接运行其 tracker_root 下已构建的程序，优先加载同目录 libarmor_tracker.so；六维状态为装甲板 x/vx/y/vy/z/vz，输出 armors_num=1，不估计车心、自转或半径。
+- Tracker 直接运行其 tracker_root 下已构建的程序，优先加载同目录 libarmor_tracker.so；默认 `motion_model: rotating` 使用九维状态 `[xc, v_xc, yc, v_yc, za, v_za, yaw, v_yaw, r]`，输出 `armors_num=4` 并估计车体中心、旋转角速度与双半径；切换为 `single_armor` 时退化为六维单板状态。
 - 外参直接读取 tf_params 指定的文件。
 - 瞄准算法复用 source_snapshot，TF 接收节点使用独立线程，瞄准回调使用单线程执行器。
 - 瞄准与编码器转换读取 reviewed_configuration 配套文件；跟踪输出经过命令行相同的 target_watchdog。
@@ -38,7 +38,7 @@ params/experiment.yaml 的 single_armor_template 指向原命令行脚本目录�
 
 ## YAML 调参
 
-面板直接读写 params/experiment.yaml，启动时覆盖默认跟踪参数。默认 Q 平移加速度方差 0.1，R 位置系数 0，位置方差下限 0.000001 m²。此模型实际使用 sigma2_q_xyz_max；整车模型的 Q 朝向、半径和上下界调度不参与计算，面板只显示实际使用的 R/Q 项。
+面板直接读写 params/experiment.yaml，启动时覆盖默认跟踪参数。默认运动模型为 `rotating`，Q 平移加速度方差 `0.1 / 0.05`，旋转角加速度方差 `10.0 / 5.0`，半径过程噪声 `80.0`，R 位置系数 `0`，位置方差下限 `0.000001 m²`，朝向角方差 `0.00005 rad²`。面板同时提供整车旋转与单板模型的 R/Q 调参项及运动模型切换下拉框。
 
 - `tracker.temp_lost_match_distance_growth`：TEMP_LOST 关联门限扩展速率，默认 2.5 m/s，必须非负。
 - `tracker.temp_lost_max_match_distance`：TEMP_LOST 最大关联距离，默认 0.60 m，必须不小于 `tracker.max_match_distance`。
@@ -66,11 +66,11 @@ PlotJuggler 加载 plotjuggler/experiment.xml。在 Start Streaming 提示中选
 | /experiment/angles/unpredicted | 滤波后、不加预测与弹道补偿的视线角 |
 | /experiment/angles/solved | 局部坐标系中的解算角 |
 | /experiment/angles/wire_target | 主机串口成功写出的角度，不代表 MCU 已执行 |
-| /experiment/motion/velocity | 单装甲板 vx/vy/vz |
-| /experiment/motion/acceleration | 单装甲板滤波速度按源时间差分的加速度 |
-| /experiment/motion/speed_xy | 单装甲板平移速度大小 |
-| /experiment/motion/yaw_rate | 单装甲板模型固定为零 |
-| /experiment/motion/yaw_acceleration | 单装甲板模型固定为零 |
+| /experiment/motion/velocity | 车体中心（整车旋转模式）或单板 vx/vy/vz |
+| /experiment/motion/acceleration | 滤波速度按源时间差分的加速度 |
+| /experiment/motion/speed_xy | 水平平移速度大小 |
+| /experiment/motion/yaw_rate | 整车旋转角速度 `v_yaw`（单板模式固定为零） |
+| /experiment/motion/yaw_acceleration | 整车旋转角加速度（单板模式固定为零） |
 
 加速度含滤波估计噪声；切换目标、丢失目标或参考系变化后重新起算。
 

@@ -22,7 +22,7 @@ def make_aimer_class(template):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.add_on_set_parameters_callback(self.validate_tuning)
-            self.get_logger().info('已加载命令行单装甲板瞄准算法；TF 独立线程接收。')
+            self.get_logger().info('已加载瞄准解算算法（兼容整车旋转与单板）；TF 独立线程接收。')
 
         def validate_tuning(self, parameters):
             for parameter in parameters:
@@ -40,7 +40,7 @@ def make_aimer_class(template):
             return super().target_callback(target)
 
         def warn_throttled(self, message):
-            return super().warn_throttled('单装甲板瞄准解算提示：' + message)
+            return super().warn_throttled('瞄准解算提示：' + message)
 
     return ExperimentSingleArmorAimer
 

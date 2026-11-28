@@ -20,12 +20,18 @@ from std_msgs.msg import String
 import yaml
 
 
+MOTION_MODELS = ('rotating', 'single_armor')
 TUNING = (
     ('armor_tracker', 'tracker.temp_lost_match_distance_growth', 'TEMP_LOST 门限扩展速率 (m/s，重启生效)'),
     ('armor_tracker', 'tracker.temp_lost_max_match_distance', 'TEMP_LOST 最大关联距离 (m，重启生效)'),
-    ('armor_tracker', 'ekf.sigma2_q_xyz_max', 'Q 单装甲板平移加速度方差 (m²/s⁴，重启生效)'),
+    ('armor_tracker', 'ekf.sigma2_q_xyz_max', 'Q 平移加速度方差上限 (m²/s⁴，重启生效)'),
+    ('armor_tracker', 'ekf.sigma2_q_xyz_min', 'Q 平移加速度方差下限 (m²/s⁴，重启生效)'),
+    ('armor_tracker', 'ekf.sigma2_q_yaw_max', 'Q 旋转角加速度方差上限 (rad²/s⁴，重启生效)'),
+    ('armor_tracker', 'ekf.sigma2_q_yaw_min', 'Q 旋转角加速度方差下限 (rad²/s⁴，重启生效)'),
+    ('armor_tracker', 'ekf.sigma2_q_r', 'Q 半径过程噪声系数 (重启生效)'),
     ('armor_tracker', 'ekf.r_xyz_factor', 'R 位置系数（重启生效）'),
     ('armor_tracker', 'ekf.r_xyz_min', 'R 位置方差下限 (m²，重启生效)'),
+    ('armor_tracker', 'ekf.r_yaw', 'R 朝向角方差 (rad²，重启生效)'),
     ('aimer', 'prediction_time', '固定预测提前量 (s，另加弹丸飞行时间)'),
     ('aimer', 'projectile_speed', '弹速 (m/s)'),
 )
@@ -73,21 +79,25 @@ class ExperimentConsole:
         self.process = None
         self.closing = False
         self.lines = queue.Queue()
-        window.title('自瞄实验测试 · 串口 / R Q / 预测调参')
-        window.geometry('1080x850')
+        window.title('自瞄实验测试 · 整车旋转 / R Q / 预测调参')
+        window.geometry('1080x920')
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text=f'配置：{config}', wraplength=1000).pack(anchor='w')
-        ttk.Label(frame, text='命令行单装甲板版本 · 200 Hz 串口 / 请求 240 FPS · R/Q 保存后重启生效；可按需开启 RViz 与波形',
+        ttk.Label(frame, text='默认整车旋转 9 维 EKF（可切换单板对照） · 200 Hz 串口 / 请求 240 FPS · 模型与 R/Q 保存后重启生效',
                   wraplength=1000).pack(anchor='w')
         port_row = ttk.Frame(frame)
         port_row.pack(fill='x', pady=8)
         self.port = tk.StringVar(value=get_value(self.config, 'serial_bridge', 'port'))
         self.baud = tk.StringVar(value=str(get_value(self.config, 'serial_bridge', 'baud')))
+        self.motion_model = tk.StringVar(value=get_value(self.config, 'armor_tracker', 'tracker.motion_model'))
         ttk.Label(port_row, text='串口').pack(side='left')
-        ttk.Entry(port_row, textvariable=self.port, width=25).pack(side='left', padx=6)
+        ttk.Entry(port_row, textvariable=self.port, width=22).pack(side='left', padx=6)
         ttk.Label(port_row, text='波特率').pack(side='left')
-        ttk.Entry(port_row, textvariable=self.baud, width=12).pack(side='left', padx=6)
+        ttk.Entry(port_row, textvariable=self.baud, width=10).pack(side='left', padx=6)
+        ttk.Label(port_row, text='运动模型').pack(side='left', padx=(8, 0))
+        ttk.Combobox(port_row, textvariable=self.motion_model, values=MOTION_MODELS,
+                     state='readonly', width=14).pack(side='left', padx=6)
         self.rx_only = tk.BooleanVar(value=get_value(self.config, 'serial_bridge', 'receive_only'))
         ttk.Checkbutton(port_row, text='只接收反馈', variable=self.rx_only).pack(side='left', padx=12)
         group = ttk.LabelFrame(frame, text='完整测试启动节点（修改后重新启动）', padding=6)
@@ -97,7 +107,7 @@ class ExperimentConsole:
             value = tk.BooleanVar(value=get_value(self.config, 'experiment', key))
             self.switches[key] = value
             ttk.Checkbutton(group, text=label, variable=value).grid(row=i // 3, column=i % 3, sticky='w', padx=12)
-        tuning = ttk.LabelFrame(frame, text='单装甲板调参（R/Q 重启生效；提前量、弹速可在线应用）', padding=8)
+        tuning = ttk.LabelFrame(frame, text='整车旋转 / 单板模型调参（模型与 R/Q 重启生效；提前量、弹速可在线应用）', padding=8)
         tuning.pack(fill='x', pady=8)
         self.entries = {}
         for row, (name, key, label) in enumerate(TUNING):
@@ -135,6 +145,9 @@ class ExperimentConsole:
 
     def save(self):
         try:
+            motion_model = self.motion_model.get()
+            if motion_model not in MOTION_MODELS:
+                raise ValueError(f'tracker.motion_model 必须为 {MOTION_MODELS} 之一')
             values = {(name, key): float(var.get()) for (name, key), var in self.entries.items()}
             for (name, key), value in values.items():
                 positive = key in ('ekf.r_xyz_min', 'ekf.r_yaw', 'projectile_speed')
@@ -143,9 +156,14 @@ class ExperimentConsole:
             if values['armor_tracker', 'tracker.temp_lost_max_match_distance'] < get_value(
                     self.config, 'armor_tracker', 'tracker.max_match_distance'):
                 raise ValueError('tracker.temp_lost_max_match_distance 必须 >= tracker.max_match_distance')
+            if values['armor_tracker', 'ekf.sigma2_q_xyz_max'] < values['armor_tracker', 'ekf.sigma2_q_xyz_min']:
+                raise ValueError('ekf.sigma2_q_xyz_max 必须 >= ekf.sigma2_q_xyz_min')
+            if values['armor_tracker', 'ekf.sigma2_q_yaw_max'] < values['armor_tracker', 'ekf.sigma2_q_yaw_min']:
+                raise ValueError('ekf.sigma2_q_yaw_max 必须 >= ekf.sigma2_q_yaw_min')
             baud = int(self.baud.get())
             if baud <= 0:
                 raise ValueError('波特率必须大于 0')
+            set_value(self.config, 'armor_tracker', 'tracker.motion_model', motion_model)
             for (name, key), value in values.items():
                 set_value(self.config, name, key, value)
             set_value(self.config, 'serial_bridge', 'port', self.port.get())
