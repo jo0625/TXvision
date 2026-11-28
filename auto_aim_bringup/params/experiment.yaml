@@ -30,25 +30,25 @@ armor_tracker:
     max_armor_distance: 10.0
     tracker:
       motion_model: rotating
-      max_match_distance: 0.15
+      max_match_distance: 0.35
       temp_lost_match_distance_growth: 2.5
       temp_lost_max_match_distance: 0.60
-      max_match_yaw_diff: 1.0
+      max_match_yaw_diff: 0.85
       tracking_thres: 5
       lost_time_thres: 0.3
     ekf:
-      sigma2_q_xyz_max: 0.1
-      sigma2_q_xyz_min: 0.05
-      sigma2_q_yaw_max: 10.0
-      sigma2_q_yaw_min: 5.0
-      sigma2_q_r: 80.0
-      r_xyz_factor: 0.0
-      r_xyz_min: 1.0e-06
-      r_yaw: 5.0e-05
+      sigma2_q_xyz_max: 0.05
+      sigma2_q_xyz_min: 0.01
+      sigma2_q_yaw_max: 8.0
+      sigma2_q_yaw_min: 3.0
+      sigma2_q_r: 20.0
+      r_xyz_factor: 0.05
+      r_xyz_min: 0.0004
+      r_yaw: 0.005
 aimer:
   ros__parameters:
     aim_frame: pitch_joint
-    prediction_time: 0.0
+    prediction_time: 0.06
     projectile_speed: 14.7
     ballistics_enabled: true
     publish_diagnostics: true

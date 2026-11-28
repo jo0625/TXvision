@@ -125,13 +125,15 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
 
   if (!armors_msg->armors.empty()) {
     // Find the closest armor with the same id
-    Armor same_id_armor;
-    int same_id_armors_count = 0;
+    Armor jump_armor;
+    bool has_jump_armor = false;
     auto predicted_position = getArmorPositionFromState(ekf_prediction);
     double min_position_diff = DBL_MAX;
     double yaw_diff = DBL_MAX;
     double measured_yaw = 0.0;
     std::tuple<double, double, double, double, double, double> best_same_id_score{
+      DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
+    std::tuple<double, double, double, double, double, double> best_jump_score{
       DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
     int diff_count = 0;
     Armor diff_tracked_armor;
@@ -140,7 +142,6 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
     for (const auto & armor : armors_msg->armors) {
       // Only consider armors with the same id
       if (armor.number == tracked_id) {
-        same_id_armors_count++;
         // Calculate the difference between the predicted position and the current armor position
         auto p = armor.pose.position;
         Eigen::Vector3d position_vec(p.x, p.y, p.z);
@@ -156,7 +157,16 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
           yaw_diff = candidate_yaw_diff;
           measured_yaw = candidate_yaw;
           tracked_armor = armor;
-          same_id_armor = armor;
+        }
+        if (candidate_yaw_diff > max_match_yaw_diff_) {
+          const auto jump_score = std::make_tuple(
+            static_cast<double>(armor.distance_to_image_center), position_diff, candidate_yaw_diff,
+            p.x, p.y, p.z);
+          if (jump_score < best_jump_score) {
+            best_jump_score = jump_score;
+            jump_armor = armor;
+            has_jump_armor = true;
+          }
         }
       } else if (tracker_state == CHANGE_TARGET) {
         // Count diff_armor
@@ -198,10 +208,9 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
       measurement = Eigen::Vector4d(p.x, p.y, p.z, measured_yaw);
       target_state = ekf.update(measurement);
       RCLCPP_DEBUG(rclcpp::get_logger("armor_tracker"), "EKF update");
-    } else if (same_id_armors_count == 1 && yaw_diff > max_match_yaw_diff_) {
-      // Matched armor not found, but there is only one armor with the same id
-      // and yaw has jumped, take this case as the target is spinning and armor jumped
-      handleArmorJump(same_id_armor, ekf_prediction(6));
+    } else if (has_jump_armor) {
+      // Matched armor not found, and a same-id plate jumped in yaw while spinning
+      handleArmorJump(jump_armor, ekf_prediction(6));
     } else {
       // No matched armor found
       RCLCPP_WARN(rclcpp::get_logger("armor_tracker"), "No matched armor found!");

@@ -255,7 +255,7 @@ def test_direct_launch_with_pty_feedback_angles_and_tuning(tmp_path, serial_only
         while not future.done():
             pump(0.02)
         assert [v.double_value for v in future.result().values] == pytest.approx(
-            [1e-6, 0.1, 5e-5, 10.0])
+            [4e-4, 0.05, 0.005, 8.0])
         aimer_client = ParameterClient(node, '/aimer')
         assert aimer_client.services_are_ready()
         future = aimer_client.set_parameters_atomically([Parameter('prediction_time', value=0.02)])
