@@ -373,6 +373,33 @@ TEST_F(TrackerTest, SwitchedTargetCountsItsInitializationAsFirstFrame)
   EXPECT_EQ(tracker_.tracker_state, Tracker::TRACKING);
 }
 
+TEST(TrackerCandidateYaw, DualVisiblePlatesAllowArmorJumpWhenDepartingPlateMisses)
+{
+  const auto initial = makeArmor(1.60, 0.00, 0.20, 0.0, "armor");
+  auto departing = makeArmor(1.98, -0.25, 0.20, 0.55, "armor");
+  departing.distance_to_image_center = 180.0;
+  auto incoming = makeArmor(1.62, 0.18, 0.25, -1.25, "armor");
+  incoming.distance_to_image_center = 40.0;
+
+  auto forward_dt = std::make_shared<double>(0.02);
+  Tracker forward(0.25, 0.85);
+  configureEkf(forward, forward_dt);
+  forward.tracking_thres = 1;
+  forward.init(makeArmors({initial}));
+  forward.update(makeArmors({departing, incoming}), *forward_dt);
+
+  auto reverse_dt = std::make_shared<double>(0.02);
+  Tracker reverse(0.25, 0.85);
+  configureEkf(reverse, reverse_dt);
+  reverse.tracking_thres = 1;
+  reverse.init(makeArmors({initial}));
+  reverse.update(makeArmors({incoming, departing}), *reverse_dt);
+
+  EXPECT_NEAR(forward.target_state(6), -1.25, 1e-9);
+  EXPECT_NEAR(forward.target_state(4), 0.25, 1e-9);
+  EXPECT_TRUE(forward.target_state.isApprox(reverse.target_state, 1e-12));
+}
+
 class SingleArmorTest : public testing::Test
 {
 protected:

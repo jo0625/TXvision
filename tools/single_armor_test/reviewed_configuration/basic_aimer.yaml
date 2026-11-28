@@ -6,7 +6,7 @@ aimer:
     target_timeout: 0.2  # Stop producing valid commands after this many seconds.
     check_period: 0.02  # Target timeout check period, seconds.
     tf_timeout: 0.02  # Maximum transform lookup wait, seconds.
-    prediction_time: 0.0  # Fixed lead before projectile flight, seconds.
+    prediction_time: 0.06  # Fixed electromechanical lead before projectile flight, seconds.
     minimum_forward: 0.05  # Minimum armor x coordinate in gimbal frame, meters.
     minimum_distance: 0.1  # Minimum 3D aiming distance, meters.
     ballistics_enabled: true  # Opt in via ballistic_aimer.launch.py; speed below is estimated.
