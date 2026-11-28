@@ -63,10 +63,25 @@ class BasicAimerNode(Node):
         self.max_track_phase_deg = float(
             self.declare_parameter("max_track_phase_deg", 32.0).value
         )
+        self.anti_spin_v_yaw_thres = float(
+            self.declare_parameter("anti_spin_v_yaw_thres", 1.2).value
+        )
+        self.anti_spin_max_track_angle_deg = float(
+            self.declare_parameter("anti_spin_max_track_angle_deg", 0.0).value
+        )
+        if not math.isfinite(self.anti_spin_v_yaw_thres) or self.anti_spin_v_yaw_thres <= 0.0:
+            raise ValueError("anti_spin_v_yaw_thres must be positive")
+        if (
+            not math.isfinite(self.anti_spin_max_track_angle_deg)
+            or not 0.0 <= self.anti_spin_max_track_angle_deg < 45.0
+        ):
+            raise ValueError("anti_spin_max_track_angle_deg must be in [0, 45)")
         self.plate_selector = RotatingPlateSelector(
             switch_hysteresis_rad=math.radians(self.switch_hysteresis_deg),
             switch_upstream_bias_rad=math.radians(self.switch_upstream_bias_deg),
             max_track_phase_rad=math.radians(self.max_track_phase_deg),
+            anti_spin_v_yaw_thres=self.anti_spin_v_yaw_thres,
+            anti_spin_max_track_angle_rad=math.radians(self.anti_spin_max_track_angle_deg),
         )
         self.minimum_forward = float(
             self.declare_parameter("minimum_forward", 0.05).value
@@ -256,6 +271,12 @@ class BasicAimerNode(Node):
         return yaw, pitch, flight_time
 
     def target_callback(self, target: Target) -> None:
+        self.plate_selector.anti_spin_v_yaw_thres = float(
+            self.get_parameter("anti_spin_v_yaw_thres").value
+        )
+        self.plate_selector.anti_spin_max_track_angle_rad = math.radians(
+            float(self.get_parameter("anti_spin_max_track_angle_deg").value)
+        )
         self.solution_source_ns = (
             target.header.stamp.sec * 1_000_000_000 + target.header.stamp.nanosec)
         self.ballistic_observation = {}
@@ -280,22 +301,26 @@ class BasicAimerNode(Node):
             stamp_s = target.header.stamp.sec + target.header.stamp.nanosec * 1e-9
             flight_time = 0.0
             for iteration in range(10 if self.ballistics_enabled else 1):
-                candidates, world_aim_point, selected_index, selected_armor_yaw = (
-                    self.plate_selector.select(
-                        Point3(target.position.x, target.position.y, target.position.z),
-                        Point3(target.velocity.x, target.velocity.y, target.velocity.z),
-                        target.yaw,
-                        target.v_yaw,
-                        target.armors_num,
-                        target.radius_1,
-                        target.radius_2,
-                        target.dz,
-                        self.prediction_time + flight_time,
-                        origin,
-                        target.id,
-                        target.header.frame_id,
-                        stamp_s,
-                    )
+                (
+                    candidates,
+                    world_aim_point,
+                    selected_index,
+                    selected_armor_yaw,
+                    anti_spin_active,
+                ) = self.plate_selector.select(
+                    Point3(target.position.x, target.position.y, target.position.z),
+                    Point3(target.velocity.x, target.velocity.y, target.velocity.z),
+                    target.yaw,
+                    target.v_yaw,
+                    target.armors_num,
+                    target.radius_1,
+                    target.radius_2,
+                    target.dz,
+                    self.prediction_time + flight_time,
+                    origin,
+                    target.id,
+                    target.header.frame_id,
+                    stamp_s,
                 )
                 transformed = [
                     self.transform_point(point, target, self.aim_frame)
@@ -320,7 +345,11 @@ class BasicAimerNode(Node):
             else:
                 raise ValueError("ballistic flight time did not converge")
             self.plate_selector.commit(
-                target.id, target.header.frame_id, stamp_s, selected_armor_yaw
+                target.id,
+                target.header.frame_id,
+                stamp_s,
+                selected_armor_yaw,
+                anti_spin_active,
             )
             if trace:
                 trace.emit('aimer_solution', source_stamp_ns=self.stability_source,

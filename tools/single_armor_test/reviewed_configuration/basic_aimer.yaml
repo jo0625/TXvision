@@ -7,6 +7,8 @@ aimer:
     check_period: 0.02  # Target timeout check period, seconds.
     tf_timeout: 0.02  # Maximum transform lookup wait, seconds.
     prediction_time: 0.06  # Fixed electromechanical lead before projectile flight, seconds.
+    anti_spin_v_yaw_thres: 1.2  # Activate center-lock anti-spin when |v_yaw| >= this rad/s.
+    anti_spin_max_track_angle_deg: 0.0  # 0.0 = pure zero-swing center lock; e.g. 3.0 = narrow micro-follow.
     minimum_forward: 0.05  # Minimum armor x coordinate in gimbal frame, meters.
     minimum_distance: 0.1  # Minimum 3D aiming distance, meters.
     ballistics_enabled: true  # Opt in via ballistic_aimer.launch.py; speed below is estimated.
