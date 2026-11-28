@@ -26,12 +26,17 @@ def make_aimer_class(template):
 
         def validate_tuning(self, parameters):
             for parameter in parameters:
-                if parameter.name in ('prediction_time', 'projectile_speed'):
+                if parameter.name in ('prediction_time', 'projectile_speed', 'anti_spin_v_yaw_thres'):
                     value = parameter.value
-                    if (not math.isfinite(value) or value < 0
-                            or (parameter.name == 'projectile_speed' and value == 0)):
+                    positive = parameter.name in ('projectile_speed', 'anti_spin_v_yaw_thres')
+                    if not math.isfinite(value) or value < 0 or (positive and value == 0):
                         return SetParametersResult(
-                            successful=False, reason='提前量必须非负，弹速必须大于零，且均须有限')
+                            successful=False, reason='提前量必须非负，弹速与反陀螺阈值必须大于零，且均须有限')
+                elif parameter.name == 'anti_spin_max_track_angle_deg':
+                    value = parameter.value
+                    if not math.isfinite(value) or not 0.0 <= value < 45.0:
+                        return SetParametersResult(
+                            successful=False, reason='反陀螺跟板角窗必须在 [0, 45) 度范围内')
             return SetParametersResult(successful=True)
 
         def target_callback(self, target):

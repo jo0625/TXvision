@@ -1,4 +1,4 @@
-"""Pure geometry and stateful plate selection used by the armor aimer."""
+"""Pure geometry and anti-spin center-lock selector used by the armor aimer."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ class PlateLockState:
     frame_id: str
     stamp_s: float
     armor_yaw: float
+    anti_spin_active: bool = False
 
 
 def shortest_angular_distance(from_angle: float, to_angle: float) -> float:
@@ -89,7 +90,7 @@ def reconstruct_armor_points(
 
 
 class RotatingPlateSelector:
-    """Hysteresis-stabilized front-window plate selector for spinning multi-plate targets."""
+    """Center-lock / narrow-window anti-spin selector for spinning multi-plate targets."""
 
     def __init__(
         self,
@@ -98,12 +99,20 @@ class RotatingPlateSelector:
         keep_max_phase_rad: float = math.radians(40.0),
         max_track_phase_rad: float = math.radians(32.0),
         spin_activation_rad_s: float = 0.5,
+        anti_spin_enabled: bool = True,
+        anti_spin_v_yaw_thres: float = 1.2,
+        anti_spin_exit_ratio: float = 0.7,
+        anti_spin_max_track_angle_rad: float = 0.0,
     ) -> None:
         self.switch_hysteresis_rad = switch_hysteresis_rad
         self.switch_upstream_bias_rad = switch_upstream_bias_rad
         self.keep_max_phase_rad = keep_max_phase_rad
         self.max_track_phase_rad = max_track_phase_rad
         self.spin_activation_rad_s = spin_activation_rad_s
+        self.anti_spin_enabled = anti_spin_enabled
+        self.anti_spin_v_yaw_thres = anti_spin_v_yaw_thres
+        self.anti_spin_exit_ratio = anti_spin_exit_ratio
+        self.anti_spin_max_track_angle_rad = anti_spin_max_track_angle_rad
         self.state: Optional[PlateLockState] = None
 
     def reset(self) -> None:
@@ -124,7 +133,7 @@ class RotatingPlateSelector:
         target_id: str,
         frame_id: str,
         stamp_s: float,
-    ) -> tuple[list[Point3], Point3, int, float]:
+    ) -> tuple[list[Point3], Point3, int, float, bool]:
         candidates = reconstruct_armor_points(
             center,
             velocity,
@@ -137,7 +146,7 @@ class RotatingPlateSelector:
             prediction_time,
         )
         if armor_count == 1:
-            return candidates, candidates[0], 0, 0.0
+            return candidates, candidates[0], 0, 0.0, False
 
         predicted_center = Point3(
             center.x + velocity.x * prediction_time,
@@ -147,9 +156,26 @@ class RotatingPlateSelector:
         predicted_yaw = yaw + yaw_velocity * prediction_time
         dx = predicted_center.x - origin.x
         dy = predicted_center.y - origin.y
-        center_yaw = math.atan2(dy, dx) if (dx != 0.0 or dy != 0.0) else 0.0
+        dist_center = math.hypot(dx, dy)
+        center_yaw = math.atan2(dy, dx) if dist_center > 0.0 else 0.0
 
-        spinning = abs(yaw_velocity) >= self.spin_activation_rad_s
+        same_track = (
+            self.state is not None
+            and self.state.target_id == target_id
+            and self.state.frame_id == frame_id
+        )
+        prev_anti_spin = self.state.anti_spin_active if same_track else False
+        abs_vyaw = abs(yaw_velocity)
+        if not self.anti_spin_enabled:
+            anti_spin_active = False
+        elif abs_vyaw >= self.anti_spin_v_yaw_thres:
+            anti_spin_active = True
+        elif abs_vyaw < self.anti_spin_v_yaw_thres * self.anti_spin_exit_ratio:
+            anti_spin_active = False
+        else:
+            anti_spin_active = prev_anti_spin
+
+        spinning = abs_vyaw >= self.spin_activation_rad_s
         spin_sign = 1.0 if yaw_velocity >= 0.0 else -1.0
         bias = self.switch_upstream_bias_rad * spin_sign if spinning else 0.0
 
@@ -164,11 +190,7 @@ class RotatingPlateSelector:
             scores.append(abs(phase + bias))
 
         best_index = min(range(armor_count), key=scores.__getitem__)
-        if (
-            self.state is not None
-            and self.state.target_id == target_id
-            and self.state.frame_id == frame_id
-        ):
+        if same_track and self.state is not None:
             dt = stamp_s - self.state.stamp_s
             if 0.0 <= dt <= 0.3:
                 expected_yaw = self.state.armor_yaw + yaw_velocity * dt
@@ -184,31 +206,52 @@ class RotatingPlateSelector:
 
         selected_phase = phases[best_index]
         selected_armor_yaw = armor_yaws[best_index]
+        use_first_pair = armor_count != 4 or best_index % 2 == 0
+        radius = radius_1 if use_first_pair else radius_2
+        height_offset = 0.0 if use_first_pair else dz
+
+        max_phase: Optional[float] = None
+        if anti_spin_active:
+            alpha = self.anti_spin_max_track_angle_rad
+            if alpha <= 0.0:
+                max_phase = 0.0
+            else:
+                sine_arg = (dist_center / max(radius, 1e-6)) * math.sin(alpha)
+                if sine_arg >= 1.0:
+                    max_phase = self.max_track_phase_rad
+                else:
+                    max_phase = min(
+                        self.max_track_phase_rad, max(0.0, math.asin(sine_arg) - alpha)
+                    )
+        elif spinning:
+            max_phase = self.max_track_phase_rad
+
         aim_world = candidates[best_index]
-        if spinning and abs(selected_phase) > self.max_track_phase_rad:
-            clamped_phase = max(
-                -self.max_track_phase_rad, min(self.max_track_phase_rad, selected_phase)
-            )
+        if max_phase is not None and abs(selected_phase) > max_phase:
+            clamped_phase = max(-max_phase, min(max_phase, selected_phase))
             clamped_yaw = center_yaw + clamped_phase
-            use_first_pair = armor_count != 4 or best_index % 2 == 0
-            radius = radius_1 if use_first_pair else radius_2
-            height_offset = 0.0 if use_first_pair else dz
             aim_world = Point3(
                 predicted_center.x - radius * math.cos(clamped_yaw),
                 predicted_center.y - radius * math.sin(clamped_yaw),
                 predicted_center.z + height_offset,
             )
 
-        return candidates, aim_world, best_index, selected_armor_yaw
+        return candidates, aim_world, best_index, selected_armor_yaw, anti_spin_active
 
     def commit(
-        self, target_id: str, frame_id: str, stamp_s: float, selected_armor_yaw: float
+        self,
+        target_id: str,
+        frame_id: str,
+        stamp_s: float,
+        selected_armor_yaw: float,
+        anti_spin_active: bool = False,
     ) -> None:
         self.state = PlateLockState(
             target_id=target_id,
             frame_id=frame_id,
             stamp_s=stamp_s,
             armor_yaw=selected_armor_yaw,
+            anti_spin_active=anti_spin_active,
         )
 
 

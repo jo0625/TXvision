@@ -285,7 +285,7 @@ aimer.main()
 def test_hysteresis_selector_prevents_boundary_chatter_and_survives_armor_jump():
     from aimer_geometry import RotatingPlateSelector
 
-    selector = RotatingPlateSelector()
+    selector = RotatingPlateSelector(anti_spin_enabled=False)
     center = Point3(2.0, 0.0, 0.1)
     zero_v = Point3(0.0, 0.0, 0.0)
     origin = Point3(0.0, 0.0, 0.0)
@@ -295,7 +295,7 @@ def test_hysteresis_selector_prevents_boundary_chatter_and_survives_armor_jump()
     selected_yaws = []
     for idx, yaw in enumerate(yaws):
         t = 10.0 + idx * 0.01
-        _, aim_pt, _, sel_yaw = selector.select(
+        _, aim_pt, _, sel_yaw, _ = selector.select(
             center, zero_v, yaw, 2.0, 4, 0.26, 0.26, 0.0, 0.0, origin, "armor", "odom", t
         )
         selector.commit("armor", "odom", t, sel_yaw)
@@ -307,11 +307,11 @@ def test_hysteresis_selector_prevents_boundary_chatter_and_survives_armor_jump()
     assert all(abs(b - a) < 0.2 for a, b in zip(selected_yaws, selected_yaws[1:]))
 
     # Simulate tracker handleArmorJump shifting target.yaw by -90 deg while tracking continues.
-    _, aim_before, _, yaw_before = selector.select(
+    _, aim_before, _, yaw_before, _ = selector.select(
         center, zero_v, math.radians(10.0), 2.0, 4, 0.26, 0.26, 0.0, 0.0, origin, "armor", "odom", 11.0
     )
     selector.commit("armor", "odom", 11.0, yaw_before)
-    _, aim_after, _, _ = selector.select(
+    _, aim_after, _, _, _ = selector.select(
         center,
         zero_v,
         math.radians(10.0) - math.pi / 2.0 + 2.0 * 0.01,
@@ -327,4 +327,51 @@ def test_hysteresis_selector_prevents_boundary_chatter_and_survives_armor_jump()
         11.01,
     )
     assert abs(aim_after.y - aim_before.y) < 0.01
+
+
+def test_center_lock_anti_spin_eliminates_yaw_swing_and_supports_narrow_window():
+    rclpy.init()
+    aimer = BasicAimerNode(
+        parameter_overrides=[
+            Parameter("aim_frame", value="odom"),
+            Parameter("anti_spin_v_yaw_thres", value=1.2),
+            Parameter("anti_spin_max_track_angle_deg", value=0.0),
+        ]
+    )
+    commands = []
+    original_publisher = aimer.publisher
+    aimer.publisher = SimpleNamespace(publish=commands.append)
+    try:
+        for idx, yaw_deg in enumerate((-35.0, -15.0, 0.0, 20.0, 40.0)):
+            target = Target()
+            target.header.frame_id = "odom"
+            target.header.stamp.sec = 20
+            target.header.stamp.nanosec = idx * 10_000_000
+            target.tracking = True
+            target.id = "armor"
+            target.armors_num = 4
+            target.position.x = 2.0
+            target.position.z = 0.3
+            target.yaw = math.radians(yaw_deg)
+            target.v_yaw = 2.5
+            target.radius_1 = 0.25
+            target.radius_2 = 0.25
+            aimer.target_callback(target)
+            assert commands[-1].valid
+            assert commands[-1].yaw == pytest.approx(0.0, abs=1e-9)
+            assert commands[-1].pitch == pytest.approx(math.atan2(0.3, 2.0 - 0.25), abs=1e-9)
+
+        # Live narrow-window tuning (3.0 deg) bounds horizontal excursion to +/-3.0 deg.
+        assert aimer.set_parameters_atomically(
+            [Parameter("anti_spin_max_track_angle_deg", value=3.0)]
+        ).successful
+        target.header.stamp.nanosec = 90_000_000
+        target.yaw = math.radians(35.0)
+        aimer.target_callback(target)
+        assert commands[-1].valid
+        assert abs(commands[-1].yaw) == pytest.approx(math.radians(3.0), abs=1e-6)
+    finally:
+        aimer.publisher = original_publisher
+        aimer.destroy_node()
+        rclpy.shutdown()
 

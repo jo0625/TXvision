@@ -49,6 +49,8 @@ aimer:
   ros__parameters:
     aim_frame: pitch_joint
     prediction_time: 0.06
+    anti_spin_v_yaw_thres: 1.2
+    anti_spin_max_track_angle_deg: 0.0
     projectile_speed: 14.7
     ballistics_enabled: true
     publish_diagnostics: true

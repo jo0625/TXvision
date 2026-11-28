@@ -33,6 +33,8 @@ TUNING = (
     ('armor_tracker', 'ekf.r_xyz_min', 'R 位置方差下限 (m²，重启生效)'),
     ('armor_tracker', 'ekf.r_yaw', 'R 朝向角方差 (rad²，重启生效)'),
     ('aimer', 'prediction_time', '固定预测提前量 (s，另加弹丸飞行时间)'),
+    ('aimer', 'anti_spin_v_yaw_thres', '反陀螺触发角速度阈值 (rad/s，在线生效)'),
+    ('aimer', 'anti_spin_max_track_angle_deg', '反陀螺跟板角窗 (°，0=锁中心零摆头，在线生效)'),
     ('aimer', 'projectile_speed', '弹速 (m/s)'),
 )
 SWITCHES = (
@@ -150,9 +152,11 @@ class ExperimentConsole:
                 raise ValueError(f'tracker.motion_model 必须为 {MOTION_MODELS} 之一')
             values = {(name, key): float(var.get()) for (name, key), var in self.entries.items()}
             for (name, key), value in values.items():
-                positive = key in ('ekf.r_xyz_min', 'ekf.r_yaw', 'projectile_speed')
+                positive = key in ('ekf.r_xyz_min', 'ekf.r_yaw', 'projectile_speed', 'anti_spin_v_yaw_thres')
                 if not math.isfinite(value) or value < 0 or (positive and value == 0):
                     raise ValueError(f'{key} 必须为有限的' + ('正数' if positive else '非负数'))
+            if values['aimer', 'anti_spin_max_track_angle_deg'] >= 45.0:
+                raise ValueError('anti_spin_max_track_angle_deg 必须小于 45 度')
             if values['armor_tracker', 'tracker.temp_lost_max_match_distance'] < get_value(
                     self.config, 'armor_tracker', 'tracker.max_match_distance'):
                 raise ValueError('tracker.temp_lost_max_match_distance 必须 >= tracker.max_match_distance')
