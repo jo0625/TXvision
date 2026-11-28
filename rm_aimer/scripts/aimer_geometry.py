@@ -1,9 +1,10 @@
-"""Pure geometry used by the basic armor aimer."""
+"""Pure geometry and stateful plate selection used by the armor aimer."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Optional
 
 # Preserve the original import path used by callers and existing tests.
 from ballistic_solver import solve_ballistic_pitch
@@ -14,6 +15,18 @@ class Point3:
     x: float
     y: float
     z: float
+
+
+@dataclass
+class PlateLockState:
+    target_id: str
+    frame_id: str
+    stamp_s: float
+    armor_yaw: float
+
+
+def shortest_angular_distance(from_angle: float, to_angle: float) -> float:
+    return math.atan2(math.sin(to_angle - from_angle), math.cos(to_angle - from_angle))
 
 
 def reconstruct_armor_points(
@@ -73,6 +86,130 @@ def reconstruct_armor_points(
             )
         )
     return points
+
+
+class RotatingPlateSelector:
+    """Hysteresis-stabilized front-window plate selector for spinning multi-plate targets."""
+
+    def __init__(
+        self,
+        switch_hysteresis_rad: float = math.radians(14.0),
+        switch_upstream_bias_rad: float = math.radians(11.5),
+        keep_max_phase_rad: float = math.radians(40.0),
+        max_track_phase_rad: float = math.radians(32.0),
+        spin_activation_rad_s: float = 0.5,
+    ) -> None:
+        self.switch_hysteresis_rad = switch_hysteresis_rad
+        self.switch_upstream_bias_rad = switch_upstream_bias_rad
+        self.keep_max_phase_rad = keep_max_phase_rad
+        self.max_track_phase_rad = max_track_phase_rad
+        self.spin_activation_rad_s = spin_activation_rad_s
+        self.state: Optional[PlateLockState] = None
+
+    def reset(self) -> None:
+        self.state = None
+
+    def select(
+        self,
+        center: Point3,
+        velocity: Point3,
+        yaw: float,
+        yaw_velocity: float,
+        armor_count: int,
+        radius_1: float,
+        radius_2: float,
+        dz: float,
+        prediction_time: float,
+        origin: Point3,
+        target_id: str,
+        frame_id: str,
+        stamp_s: float,
+    ) -> tuple[list[Point3], Point3, int, float]:
+        candidates = reconstruct_armor_points(
+            center,
+            velocity,
+            yaw,
+            yaw_velocity,
+            armor_count,
+            radius_1,
+            radius_2,
+            dz,
+            prediction_time,
+        )
+        if armor_count == 1:
+            return candidates, candidates[0], 0, 0.0
+
+        predicted_center = Point3(
+            center.x + velocity.x * prediction_time,
+            center.y + velocity.y * prediction_time,
+            center.z + velocity.z * prediction_time,
+        )
+        predicted_yaw = yaw + yaw_velocity * prediction_time
+        dx = predicted_center.x - origin.x
+        dy = predicted_center.y - origin.y
+        center_yaw = math.atan2(dy, dx) if (dx != 0.0 or dy != 0.0) else 0.0
+
+        spinning = abs(yaw_velocity) >= self.spin_activation_rad_s
+        spin_sign = 1.0 if yaw_velocity >= 0.0 else -1.0
+        bias = self.switch_upstream_bias_rad * spin_sign if spinning else 0.0
+
+        armor_yaws = []
+        phases = []
+        scores = []
+        for index in range(armor_count):
+            armor_yaw = predicted_yaw + index * 2.0 * math.pi / armor_count
+            phase = shortest_angular_distance(center_yaw, armor_yaw)
+            armor_yaws.append(armor_yaw)
+            phases.append(phase)
+            scores.append(abs(phase + bias))
+
+        best_index = min(range(armor_count), key=scores.__getitem__)
+        if (
+            self.state is not None
+            and self.state.target_id == target_id
+            and self.state.frame_id == frame_id
+        ):
+            dt = stamp_s - self.state.stamp_s
+            if 0.0 <= dt <= 0.3:
+                expected_yaw = self.state.armor_yaw + yaw_velocity * dt
+                locked_index = min(
+                    range(armor_count),
+                    key=lambda idx: abs(shortest_angular_distance(expected_yaw, armor_yaws[idx])),
+                )
+                if (
+                    abs(phases[locked_index]) < self.keep_max_phase_rad
+                    and scores[locked_index] <= scores[best_index] + self.switch_hysteresis_rad
+                ):
+                    best_index = locked_index
+
+        selected_phase = phases[best_index]
+        selected_armor_yaw = armor_yaws[best_index]
+        aim_world = candidates[best_index]
+        if spinning and abs(selected_phase) > self.max_track_phase_rad:
+            clamped_phase = max(
+                -self.max_track_phase_rad, min(self.max_track_phase_rad, selected_phase)
+            )
+            clamped_yaw = center_yaw + clamped_phase
+            use_first_pair = armor_count != 4 or best_index % 2 == 0
+            radius = radius_1 if use_first_pair else radius_2
+            height_offset = 0.0 if use_first_pair else dz
+            aim_world = Point3(
+                predicted_center.x - radius * math.cos(clamped_yaw),
+                predicted_center.y - radius * math.sin(clamped_yaw),
+                predicted_center.z + height_offset,
+            )
+
+        return candidates, aim_world, best_index, selected_armor_yaw
+
+    def commit(
+        self, target_id: str, frame_id: str, stamp_s: float, selected_armor_yaw: float
+    ) -> None:
+        self.state = PlateLockState(
+            target_id=target_id,
+            frame_id=frame_id,
+            stamp_s=stamp_s,
+            armor_yaw=selected_armor_yaw,
+        )
 
 
 def select_closest_forward_point(
