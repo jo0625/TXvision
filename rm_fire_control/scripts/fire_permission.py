@@ -70,7 +70,7 @@ class FirePermission:
         self._reset()
         return Decision(False, reason, yaw_error, pitch_error)
 
-    def evaluate(self, command, feedback, *, now, ros_now):
+    def evaluate(self, command, feedback, *, now, ros_now, window_open=True):
         c = self.config
         if not all(math.isfinite(v) for v in (now, ros_now)):
             return self.deny("invalid_clock")
@@ -121,4 +121,6 @@ class FirePermission:
             self.sample_stamp = command.stamp
             self.samples += 1
         ready = now - self.since >= c.settle_time and self.samples >= c.min_samples
+        if not window_open:
+            return Decision(False, "anti_spin_gap_hold", yaw_error, pitch_error)
         return Decision(ready, "ready" if ready else "settling", yaw_error, pitch_error)

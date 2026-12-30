@@ -1,0 +1,12 @@
+{
+  "workspace_root": "/home/rm/ros_ws",
+  "runtime_root": "/home/rm/ros_ws/src/rm_auto_aim",
+  "tracker_root": "/home/rm/ros_ws",
+  "tf_params": "/home/rm/ros_ws/src/rm_auto_aim/rm_serial_driver/config/gimbal_tf.yaml",
+  "aimer_params": "reviewed_configuration/basic_aimer.yaml",
+  "preview_params": "reviewed_configuration/controller_preview.yaml",
+  "runs_root": "/home/rm/ros_ws/runs",
+  "tracker_params": "/home/rm/ros_ws/src/rm_auto_aim/auto_aim_bringup/params/tracker_params.yaml",
+  "tracker_params_rotating": "/home/rm/ros_ws/src/rm_auto_aim/auto_aim_bringup/params/tracker_params_rotating.yaml",
+  "record_rosbag": false
+}

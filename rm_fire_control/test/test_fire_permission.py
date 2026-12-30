@@ -124,6 +124,20 @@ def test_clock_rollback_revokes_and_resets():
     assert step(p, 0.11).reason == "settling"
 
 
+def test_rotating_window_settles_during_gap_and_fires_immediately_on_entry():
+    p = policy()
+    for t in (0.0, 0.08, 0.16):
+        a, b = samples(t)
+        res = p.evaluate(a, b, now=t, ros_now=100 + t, window_open=False)
+        assert not res.allowed and res.reason == "anti_spin_gap_hold"
+    a, b = samples(0.17)
+    res_open = p.evaluate(a, b, now=0.17, ros_now=100.17, window_open=True)
+    assert res_open.allowed and res_open.reason == "ready"
+    a2, b2 = samples(0.18)
+    res_close = p.evaluate(a2, b2, now=0.18, ros_now=100.18, window_open=False)
+    assert not res_close.allowed and res_close.reason == "anti_spin_gap_hold"
+
+
 @pytest.mark.parametrize("kwargs", [
     {"max_age": 0}, {"settle_time": -1}, {"yaw_tolerance": float("nan")},
     {"pitch_tolerance": float("inf")}, {"min_samples": 1}, {"expected_frame": ""},

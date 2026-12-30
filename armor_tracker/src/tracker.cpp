@@ -2,6 +2,7 @@
 // Copyright (C) 2024 Zheng Yu
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include "armor_tracker/tracker.hpp"
 
 #include <angles/angles.h>
@@ -23,12 +24,13 @@
 
 namespace rm_auto_aim
 {
-Tracker::Tracker(double max_match_distance, double max_match_yaw_diff_)
+Tracker::Tracker(double max_match_distance, double max_match_yaw_diff_, bool single_armor)
 : tracking_thres(5),
   lost_time_thres(0.3),
   temp_lost_match_distance_growth(0.0),
   temp_lost_max_match_distance(max_match_distance),
   change_thres(20),
+  stationary_center(false),
   tracker_state(LOST),
   tracked_id(std::string("")),
   last_tracked_id(std::string("")),
@@ -39,6 +41,7 @@ Tracker::Tracker(double max_match_distance, double max_match_yaw_diff_)
   target_state(Eigen::VectorXd::Zero(9)),
   dz(0.0),
   another_r(0.2),
+  single_armor_(single_armor),
   max_match_distance_(max_match_distance),
   max_match_yaw_diff_(max_match_yaw_diff_),
   detect_count_(0),
@@ -121,7 +124,11 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
 
   bool matched = false;
   // Use KF prediction as default target state if no matched armor is found
-  target_state = ekf_prediction;
+  if (single_armor_) {
+    target_state.head(6) = ekf_prediction;
+  } else {
+    target_state = ekf_prediction;
+  }
 
   if (!armors_msg->armors.empty()) {
     // Find the closest armor with the same id
@@ -146,9 +153,11 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
         auto p = armor.pose.position;
         Eigen::Vector3d position_vec(p.x, p.y, p.z);
         double position_diff = (predicted_position - position_vec).norm();
-        const double raw_yaw = orientationToYaw(armor.pose.orientation);
-        const double candidate_yaw = unwrapYaw(raw_yaw, ekf_prediction(6));
-        const double candidate_yaw_diff = std::abs(candidate_yaw - ekf_prediction(6));
+        const double candidate_yaw =
+          single_armor_ ? 0.0
+                        : unwrapYaw(orientationToYaw(armor.pose.orientation), ekf_prediction(6));
+        const double candidate_yaw_diff =
+          single_armor_ ? 0.0 : std::abs(candidate_yaw - ekf_prediction(6));
         const auto score =
           std::make_tuple(position_diff, candidate_yaw_diff, p.x, p.y, p.z, candidate_yaw);
         if (score < best_same_id_score) {
@@ -158,14 +167,23 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
           measured_yaw = candidate_yaw;
           tracked_armor = armor;
         }
-        if (candidate_yaw_diff > max_match_yaw_diff_) {
-          const auto jump_score = std::make_tuple(
-            static_cast<double>(armor.distance_to_image_center), position_diff, candidate_yaw_diff,
-            p.x, p.y, p.z);
-          if (jump_score < best_jump_score) {
-            best_jump_score = jump_score;
-            jump_armor = armor;
-            has_jump_armor = true;
+        if (!single_armor_ && (candidate_yaw_diff > max_match_yaw_diff_ || position_diff >= max_match_distance_)) {
+          const double max_r = std::max(0.25, std::max(target_state(8), another_r));
+          const double center_xy_diff = std::hypot(
+            p.x - ekf_prediction(0), p.y - ekf_prediction(2));
+          const double z_jump_diff = std::abs(p.z - ekf_prediction(4));
+          const bool jump_geometry_valid =
+            (!stationary_center && tracker_state == TEMP_LOST && lost_duration_sec_ > 0.15) ||
+            (center_xy_diff <= std::max(0.55, 2.2 * max_r) && z_jump_diff <= 0.13);
+          if (jump_geometry_valid) {
+            const auto jump_score = std::make_tuple(
+              static_cast<double>(armor.distance_to_image_center), position_diff, candidate_yaw_diff,
+              p.x, p.y, p.z);
+            if (jump_score < best_jump_score) {
+              best_jump_score = jump_score;
+              jump_armor = armor;
+              has_jump_armor = true;
+            }
           }
         }
       } else if (tracker_state == CHANGE_TARGET) {
@@ -192,24 +210,31 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
     info_yaw_diff = yaw_diff;
 
     const double effective_match_distance =
-      tracker_state == TEMP_LOST
+      (tracker_state == TEMP_LOST && (single_armor_ || !stationary_center))
         ? std::min(
             temp_lost_max_match_distance,
             max_match_distance_ + temp_lost_match_distance_growth * (lost_duration_sec_ + dt))
         : max_match_distance_;
 
     // Check if the distance and yaw difference of closest armor are within the threshold
-    if (min_position_diff < effective_match_distance && yaw_diff < max_match_yaw_diff_) {
+    if (
+      min_position_diff < effective_match_distance &&
+      (single_armor_ || yaw_diff < max_match_yaw_diff_)) {
       // Matched armor found
       matched = true;
       auto p = tracked_armor.pose.position;
       // Update EKF
       last_yaw_ = measured_yaw;
       measurement = Eigen::Vector4d(p.x, p.y, p.z, measured_yaw);
-      target_state = ekf.update(measurement);
+      if (single_armor_) {
+        target_state.head(6) = ekf.update(measurement.head(3));
+      } else {
+        target_state = ekf.update(measurement);
+      }
       RCLCPP_DEBUG(rclcpp::get_logger("armor_tracker"), "EKF update");
-    } else if (has_jump_armor) {
+    } else if (!single_armor_ && has_jump_armor) {
       // Matched armor not found, and a same-id plate jumped in yaw while spinning
+      matched = true;
       handleArmorJump(jump_armor, ekf_prediction(6));
     } else {
       // No matched armor found
@@ -218,7 +243,15 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
   }
 
   // Keep the observed armor position unchanged when constraining the radius.
-  if (target_state(8) < 0.12 || target_state(8) > 0.4) {
+  if (!single_armor_ && stationary_center) {
+    if (target_state(1) != 0.0 || target_state(3) != 0.0 || target_state(5) != 0.0) {
+      target_state(1) = 0.0;
+      target_state(3) = 0.0;
+      target_state(5) = 0.0;
+      ekf.setState(target_state);
+    }
+  }
+  if (!single_armor_ && (target_state(8) < 0.12 || target_state(8) > 0.4)) {
     const double radius = target_state(8) < 0.12 ? 0.12 : 0.4;
     const double radius_change = radius - target_state(8);
     target_state(0) += radius_change * std::cos(target_state(6));
@@ -231,12 +264,16 @@ void Tracker::update(const Armors::SharedPtr & armors_msg, double dt)
   if (tracker_state == DETECTING) {
     if (matched) {
       detect_count_++;
+      lost_duration_sec_ = 0.0;
       if (detect_count_ >= tracking_thres) {
         detect_count_ = 0;
         tracker_state = TRACKING;
       }
     } else {
-      transitionToLost();
+      lost_duration_sec_ += dt;
+      if (lost_duration_sec_ > 0.10) {
+        transitionToLost();
+      }
     }
   } else if (tracker_state == TRACKING) {
     if (!matched) {
@@ -269,23 +306,30 @@ void Tracker::initEKF(const Armor & a)
   double xa = a.pose.position.x;
   double ya = a.pose.position.y;
   double za = a.pose.position.z;
-  const double yaw = orientationToYaw(a.pose.orientation);
+  const double yaw = single_armor_ ? 0.0 : orientationToYaw(a.pose.orientation);
   last_yaw_ = yaw;
 
-  // Set initial position at 0.2m behind the target
+  // Single-armor state is the observed plate; rotating state is the robot center.
   target_state = Eigen::VectorXd::Zero(9);
-  double r = 0.2;
+  double r = single_armor_ ? 0.0 : 0.2;
   double xc = xa + r * cos(yaw);
   double yc = ya + r * sin(yaw);
   dz = 0, another_r = r;
   target_state << xc, 0, yc, 0, za, 0, yaw, 0, r;
 
-  ekf.reset(target_state);
+  if (single_armor_) {
+    ekf.reset(target_state.head(6));
+  } else {
+    ekf.reset(target_state);
+  }
 }
 
 void Tracker::updateArmorsNum(const Armor & armor)
 {
-  if (armor.type == "large" && (tracked_id == "3" || tracked_id == "4" || tracked_id == "5")) {
+  if (single_armor_) {
+    tracked_armors_num = ArmorsNum::SINGLE_1;
+  } else if (
+    armor.type == "large" && (tracked_id == "3" || tracked_id == "4" || tracked_id == "5")) {
     tracked_armors_num = ArmorsNum::BALANCE_2;
   } else if (tracked_id == "outpost") {
     tracked_armors_num = ArmorsNum::OUTPOST_3;
@@ -298,14 +342,37 @@ void Tracker::handleArmorJump(const Armor & current_armor, double reference_yaw)
 {
   const double raw_yaw = orientationToYaw(current_armor.pose.orientation);
   const double yaw = unwrapYaw(raw_yaw, reference_yaw);
+  const double jump_yaw_delta = std::abs(angles::shortest_angular_distance(reference_yaw, yaw));
+  const double prev_z = target_state(4);
   last_yaw_ = yaw;
   target_state(6) = yaw;
   updateArmorsNum(current_armor);
   // Only 4 armors has 2 radius and height
   if (tracked_armors_num == ArmorsNum::NORMAL_4) {
-    dz = target_state(4) - current_armor.pose.position.z;
-    target_state(4) = current_armor.pose.position.z;
-    std::swap(target_state(8), another_r);
+    constexpr double kOppositeJumpYawRad = 2.35619449;  // 135 deg: skipped 1 plate -> opposite same-pair plate
+    constexpr double kMaxPhysicalDz = 0.105;            // physical high-low step cap (m)
+    if (jump_yaw_delta >= kOppositeJumpYawRad && std::abs(dz) > 0.015) {
+      // 180-deg jump lands on the same height/radius pair: preserve dz and radii
+      if (std::abs(current_armor.pose.position.z - prev_z) <= 0.05) {
+        target_state(4) = 0.5 * prev_z + 0.5 * current_armor.pose.position.z;
+      }
+    } else {
+      const double raw_dz = std::clamp(
+        prev_z - current_armor.pose.position.z, -kMaxPhysicalDz, kMaxPhysicalDz);
+      if (std::abs(dz) > 0.02) {
+        const double new_sign = (std::abs(raw_dz) > 0.015)
+                                  ? ((raw_dz >= 0.0) ? 1.0 : -1.0)
+                                  : ((dz >= 0.0) ? -1.0 : 1.0);
+        const double new_mag = std::clamp(
+          0.65 * std::abs(dz) + 0.35 * std::abs(raw_dz), 0.0, kMaxPhysicalDz);
+        dz = new_sign * new_mag;
+        target_state(4) = prev_z - dz;
+      } else {
+        dz = raw_dz;
+        target_state(4) = prev_z - dz;
+      }
+      std::swap(target_state(8), another_r);
+    }
   }
   RCLCPP_WARN(rclcpp::get_logger("armor_tracker"), "Armor jump!");
 
@@ -322,9 +389,17 @@ void Tracker::handleArmorJump(const Armor & current_armor, double reference_yaw)
     target_state(3) = 0;                   // vyc
     target_state(4) = p.z;                 // za
     target_state(5) = 0;                   // vza
+    if (std::abs(p.z - prev_z) > 0.105) {
+      dz = 0.0;
+    }
     RCLCPP_ERROR(rclcpp::get_logger("armor_tracker"), "Reset State!");
   }
 
+  if (!single_armor_ && stationary_center) {
+    target_state(1) = 0.0;
+    target_state(3) = 0.0;
+    target_state(5) = 0.0;
+  }
   ekf.setState(target_state);
 }
 
@@ -345,6 +420,9 @@ double Tracker::unwrapYaw(double raw_yaw, double reference_yaw) const
 
 Eigen::Vector3d Tracker::getArmorPositionFromState(const Eigen::VectorXd & x)
 {
+  if (single_armor_) {
+    return Eigen::Vector3d(x(0), x(2), x(4));
+  }
   // Calculate predicted position of the current armor
   double xc = x(0), yc = x(2), za = x(4);
   double yaw = x(6), r = x(8);

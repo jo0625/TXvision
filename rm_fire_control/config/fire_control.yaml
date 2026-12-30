@@ -10,11 +10,11 @@ fire_permission_control:
     expected_frame: controller_joint_targets_preview
     required_mode: 6
     max_age: 0.2
-    max_pair_skew: 0.1
-    yaw_tolerance_deg: 1.0
-    pitch_tolerance_deg: 1.0
-    settle_time: 0.15
-    min_samples: 3
+    max_pair_skew: 0.18
+    yaw_tolerance_deg: 1.5
+    pitch_tolerance_deg: 0.9
+    settle_time: 0.03
+    min_samples: 2
 serial_bridge:
   ros__parameters:
     transport: serial
@@ -25,5 +25,5 @@ serial_bridge:
     fire_command_max_age: 0.2
     fire_required_mode: 6
     fire_command_frame: controller_joint_targets_preview
-    command_rate: 50.0
+    command_rate: 200.0
     feedback_timeout: 0.2

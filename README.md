@@ -1,4 +1,49 @@
-# rm_auto_aim
+# rm_auto_aim (TXvision - Linux / ROS 2 Humble)
+
+## Linux (Ubuntu 22.04 + ROS 2 Humble) 快速部署与运行
+
+本分支已整合最新实测修复与高帧率优化，适合直接部署到新的 Ubuntu 22.04 Linux 主机运行自瞄：
+
+- **200 FPS 海康相机**：`hik_camera_node.cpp` 启用 `ADCBitDepth=0`（8-bit 读出）与 `DeviceLinkThroughputLimitMode=Off`，`camera_params.yaml` 使用可移植路径 `package://hik_camera/config/hikrobot_mv_cs016_10uc.yaml`。
+- **75+ FPS Direct OpenVINO 推理**：`yolo_armor_detector_node.py` 内置 `DirectOpenVinoPoseBackend`（C++ `PrePostProcessor` + `PCORE_ONLY` + `LATENCY`）与零拷贝图像解包。
+- **第一步相位与时序修复**：
+  - `raw_track_latch.py`：`cv2.solvePnPGeneric(..., SOLVEPNP_IPPE)` 双解物理筛选，消除远距离（2~3.5 m）平面镜像翻转导致的 `v_yaw` 崩塌。
+  - `armor_tracker/src/tracker.cpp`：闭合远距离切板死区、限制 `dz` 异常跳变、`DETECTING` 100ms 抖动容错。
+  - `basic_aimer_node.py`：动态图像年龄延迟补偿（`latency_compensation: true`），`prediction_time: 0.115`，`anti_spin_height_mode: all`，`pitch_offset_deg: 0.0`（已归零，避免不同距离下额外抬高）。
+- **开火权限与录包工具**：整合 V4 `fire_permission_node.py` / `experiment_console.py` / `experiment_test.launch.py`，并附带 `tools/analyze_exp_bag.py`、`tools/export_openvino.py`、`tools/setup_linux_workspace.sh`。
+
+### 一键安装与编译
+
+> 前置条件：Ubuntu 22.04、已安装 **ROS 2 Humble** 与海康 **MVS Linux SDK (`/opt/MVS`)**。
+
+```bash
+mkdir -p ~/ros_ws/src
+cd ~/ros_ws/src
+git clone -b feat/linux-step1-200fps-release https://github.com/jo0625/TXvision.git rm_auto_aim
+bash ~/ros_ws/src/rm_auto_aim/tools/setup_linux_workspace.sh
+```
+
+### 运行与分析
+
+```bash
+# 1. 首次使用串口需加权限（执行后注销重登生效）
+sudo usermod -aG dialout $USER
+
+# 2. 锁定 CPU performance 模式以稳定 75+ FPS
+echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+
+# 3. 启动实验控制台（GUI）
+bash ~/ros_ws/src/rm_auto_aim/tools/run_experiment_test.sh
+
+# 或无界面直接启动（更高帧率）
+bash ~/ros_ws/src/rm_auto_aim/tools/run_experiment_test.sh --headless
+
+# 4. 分析最新录包
+source /opt/ros/humble/setup.bash && source ~/ros_ws/install/setup.bash
+python3 ~/ros_ws/src/rm_auto_aim/tools/analyze_exp_bag.py ~/ros_ws/runs
+```
+
+---
 
 ## Overview
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fire permission publisher; preview by default, never opens a serial port."""
+from dataclasses import replace
 import json
 import math
 import time
@@ -11,7 +12,7 @@ from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 
 from fire_permission import Command, Config, Feedback, FirePermission
 
@@ -39,21 +40,48 @@ class FirePermissionNode(Node):
         ))
         command_topic = param("command_topic", "/controller_command_preview/command")
         feedback_topic = param("feedback_topic", "/serial_bridge/feedback")
+        fire_window_topic = param("fire_window_topic", "/aimer/fire_window_open")
         self.preview_only = bool(param("preview_only", True))
+        self.window_open = True
         self.command_stamp_ns = None
         self.feedback_stamp_ns = None
         self.command = self.feedback = None
         self.publisher = self.create_publisher(String, param("decision_topic", "~/decision"), 1)
         self.create_subscription(AimCommand, command_topic, self.on_command, qos_profile_sensor_data)
         self.create_subscription(GimbalFeedback, feedback_topic, self.on_feedback, qos_profile_sensor_data)
+        if fire_window_topic:
+            self.create_subscription(Bool, str(fire_window_topic), self.on_fire_window, 10)
         # A steady timer still clears permission when /clock pauses.
         self.timer_clock = Clock(clock_type=ClockType.STEADY_TIME)
         self.create_timer(0.02, self.publish_decision, clock=self.timer_clock)
-        self.add_on_set_parameters_callback(lambda _: SetParametersResult(
-            successful=False, reason="Restart the preview node to apply parameters"))
+        self.add_on_set_parameters_callback(self.on_set_parameters)
         self.publish_decision()
         self.get_logger().info("Preview only: no serial output" if self.preview_only else
                                "Control permits enabled: a gated serial bridge can transmit these angles")
+
+    def on_set_parameters(self, parameters):
+        new_enabled = self.policy.config.enabled
+        for parameter in parameters:
+            if parameter.name == "enabled":
+                if not isinstance(parameter.value, bool):
+                    return SetParametersResult(
+                        successful=False, reason="enabled must be a boolean")
+                new_enabled = parameter.value
+            else:
+                return SetParametersResult(
+                    successful=False,
+                    reason=f"Restart the node to apply parameter: {parameter.name}")
+        if new_enabled != self.policy.config.enabled:
+            self.policy.config = replace(self.policy.config, enabled=new_enabled)
+            if not new_enabled:
+                self.policy._reset()
+            self.publish_decision()
+            self.get_logger().info(
+                "Fire permission ENABLED online"
+                if new_enabled
+                else "Fire permission DISABLED online (aim only)"
+            )
+        return SetParametersResult(successful=True)
 
     def on_command(self, msg):
         # Evaluate old data first so a gap cannot inherit the previous settling period.
@@ -70,11 +98,18 @@ class FirePermissionNode(Node):
                                  msg.yaw, msg.pitch, msg.mode)
         self.publish_decision()
 
+    def on_fire_window(self, msg):
+        new_open = bool(msg.data)
+        if new_open != self.window_open:
+            self.window_open = new_open
+            self.publish_decision()
+
     def publish_decision(self):
         stamp_ns = self.get_clock().now().nanoseconds
         ros_now = stamp_ns * 1e-9
         decision = self.policy.evaluate(self.command, self.feedback,
-                                        now=time.monotonic(), ros_now=ros_now)
+                                        now=time.monotonic(), ros_now=ros_now,
+                                        window_open=self.window_open)
         def finite_or_none(value):
             return value if value is not None and math.isfinite(value) else None
         payload = dict(schema=1, preview_only=self.preview_only,

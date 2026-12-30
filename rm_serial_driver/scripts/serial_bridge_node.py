@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Bridge the robot USB CDC feedback and aim command protocol to ROS 2."""
+"""Bridge the robot USB CDC feedback and aim command protocol to ROS 2.
+
+TX_NOFIRE 禁发验证版：除原有 0xB5 反馈（/serial_bridge/feedback）外，
+新增解析 0xC5 只读诊断帧并以 JSON 发布到 /serial_bridge/fire_diag，
+供禁发验证调参面板显示判定结果及未通过原因。
+"""
 
 from __future__ import annotations
 
@@ -19,7 +24,7 @@ from sensor_msgs.msg import Imu
 import serial
 from std_msgs.msg import Bool, String
 
-from protocol import AIM_COMMAND, CommandGate, FeedbackParser
+from protocol import AIM_COMMAND, CommandGate, DiagFrame, FeedbackParser, encode_fire_permission
 from fire_transmit_gate import FireTransmitGate
 from windows_serial import WindowsSerialReader
 from control_latency_trace import ControlLatencyTrace
@@ -88,31 +93,36 @@ class SerialBridgeNode(Node):
         self.feedback_pub = self.create_publisher(
             GimbalFeedback, "~/feedback", qos_profile_sensor_data
         )
+        self.fire_diag_pub = self.create_publisher(
+            String, "~/fire_diag", qos_profile_sensor_data
+        )
         self.imu_pub = self.create_publisher(Imu, "~/imu", qos_profile_sensor_data)
         self.connected_pub = self.create_publisher(Bool, "~/connected", 1)
         self.feedback_alive_pub = self.create_publisher(Bool, "~/feedback_alive", 1)
         self.command_active_pub = self.create_publisher(Bool, "~/command_active", 1)
+        self.permission_active_pub = self.create_publisher(Bool, "~/permission_active", 1)
         self.tx_event_pub = (
             self.create_publisher(String, "~/tx_event", qos_profile_sensor_data)
             if self.declare_parameter("publish_diagnostics", False).value else None)
         self.tx_event_sequence = 0
+        self.permission_sequence = 0
         if not self.receive_only:
+            self.create_subscription(
+                AimCommand, "~/aim_command", self.command_callback, qos_profile_sensor_data
+            )
             if self.require_fire_permission:
                 self.create_subscription(String, self.fire_permission_topic,
                                          self.fire_permission_callback, 1)
-            else:
-                self.create_subscription(
-                    AimCommand, "~/aim_command", self.command_callback, qos_profile_sensor_data
-                )
 
         self.port = None
         self.parser = FeedbackParser()
-        self.command_gate = self.fire_gate.command_gate if self.fire_gate else CommandGate()
+        self.command_gate = CommandGate()
         self.last_open_attempt = float("-inf")
         self.last_feedback_at = float("-inf")
         self.connected_state = None
         self.feedback_alive_state = None
         self.command_active_state = None
+        self.permission_active_state = None
         self.last_pose_warning = float("-inf")
 
         # Wall-clock corrections in WSL must not pause serial I/O or health checks.
@@ -126,6 +136,7 @@ class SerialBridgeNode(Node):
         self.publish_state("connected", False)
         self.publish_state("feedback_alive", False)
         self.publish_state("command_active", False)
+        self.publish_state("permission_active", False)
         mode = "Receive-only" if self.receive_only else "Receive-only until a valid command arrives"
         self.get_logger().info(f"{mode}: {self.transport} {self.port_name} at {self.baud}")
 
@@ -138,7 +149,7 @@ class SerialBridgeNode(Node):
         publisher.publish(Bool(data=value))
 
     def republish_states(self) -> None:
-        for name in ("connected", "feedback_alive", "command_active"):
+        for name in ("connected", "feedback_alive", "command_active", "permission_active"):
             value = getattr(self, f"{name}_state")
             if value is not None:
                 getattr(self, f"{name}_pub").publish(Bool(data=value))
@@ -176,6 +187,7 @@ class SerialBridgeNode(Node):
         self.command_gate.invalidate()
         self.last_feedback_at = float("-inf")
         self.publish_state("connected", True)
+        self.publish_state("permission_active", False)
         self.get_logger().info(f"串口已打开：{self.port_name}")
 
     def close_serial(self, reason: str) -> None:
@@ -198,6 +210,7 @@ class SerialBridgeNode(Node):
         self.publish_state("connected", False)
         self.publish_state("feedback_alive", False)
         self.publish_state("command_active", False)
+        self.publish_state("permission_active", False)
         self.get_logger().error(f"串口连接已断开，将按配置重连：{reason}")
 
     def service_duplex_writes(self) -> None:
@@ -241,6 +254,9 @@ class SerialBridgeNode(Node):
                        crc_errors=self.parser.crc_errors, tail_errors=self.parser.tail_errors,
                        discarded_bytes=self.parser.discarded_bytes)
         for frame in frames:
+            if isinstance(frame, DiagFrame):
+                self.publish_fire_diag(frame)
+                continue
             if trace:
                 trace.emit("feedback", host_ns=received_ns, feedback_sequence=frame.sequence,
                            mcu_timestamp_ms=frame.mcu_timestamp_ms, parsed_ns=parsed_ns,
@@ -251,6 +267,42 @@ class SerialBridgeNode(Node):
             self.last_feedback_at = time.monotonic()
             self.publish_state("feedback_alive", True)
             self.publish_feedback(frame)
+
+    def publish_fire_diag(self, frame: DiagFrame) -> None:
+        """Publish the read-only no-fire verification status as JSON."""
+        payload = dict(
+            schema=2,
+            host_monotonic_ns=time.monotonic_ns(),
+            ros_stamp_ns=self.get_clock().now().nanoseconds,
+            diag_sequence=frame.sequence,
+            flags=frame.flags,
+            fail_reason=frame.fail_reason,
+            fail_reason_code=frame.fail_reason_code,
+            fail_reason_text=frame.fail_reason_text,
+            link_online=frame.link_online,
+            angle_ok=frame.angle_ok,
+            fire_cmd_zero=frame.fire_cmd_zero,
+            trigger_meas_zero=frame.trigger_meas_zero,
+            fric_meas_zero=frame.fric_meas_zero,
+            verify_pass=frame.verify_pass,
+            vision_mode=frame.vision_mode,
+            gimbal_online=frame.gimbal_online,
+            fire_permission=frame.fire_permission,
+            fire_permission_ok=frame.fire_permission_ok,
+            last_rx_gap_ms=frame.last_rx_gap_ms,
+            rx_frame_cnt=frame.rx_frame_cnt,
+            yaw_err_rad=frame.yaw_err_rad,
+            pitch_err_rad=frame.pitch_err_rad,
+            trigger_cmd_current=frame.trigger_cmd,
+            fric1_cmd_current=frame.fric1_cmd,
+            fric2_cmd_current=frame.fric2_cmd,
+            trigger_meas_current=frame.trigger_meas,
+            fric1_meas_current=frame.fric1_meas,
+            fric2_meas_current=frame.fric2_meas,
+            target_yaw=frame.target_yaw,
+            target_pitch=frame.target_pitch,
+        )
+        self.fire_diag_pub.publish(String(data=json.dumps(payload, allow_nan=False)))
 
     def publish_feedback(self, frame) -> None:
         stamp = self.get_clock().now().to_msg()
@@ -288,40 +340,26 @@ class SerialBridgeNode(Node):
             )
 
     def revoke_fire_permission(self, reason):
-        had_command = self.fire_gate.has_command
-        self.fire_gate.invalidate(reason)
+        if self.fire_gate is not None:
+            self.fire_gate.invalidate(reason)
+        self.publish_state("permission_active", False)
         self.publish_state("command_active", False)
-        if had_command and self.port is not None:
-            try:
-                self.port.reset_output_buffer()
-            except (serial.SerialException, OSError) as exc:
-                self.close_serial(str(exc))
 
     def fire_permission_callback(self, message: String) -> None:
         if self.receive_only or self.fire_gate is None:
             return
         if self.port is None:
-            self.revoke_fire_permission("disconnected")
+            self.fire_gate.invalidate("disconnected")
+            self.publish_state("permission_active", False)
             return
-        had_command = self.fire_gate.has_command
         accepted = self.fire_gate.update(message.data, time.monotonic(),
                                          self.get_clock().now().nanoseconds)
-        if not accepted:
-            # update() already invalidated the cached frame; flush pending OS bytes too.
-            self.publish_state("command_active", False)
-            if had_command:
-                try:
-                    self.port.reset_output_buffer()
-                except (serial.SerialException, OSError) as exc:
-                    self.close_serial(str(exc))
+        self.publish_state("permission_active", accepted)
         trace = getattr(self, "latency_trace", None)
         if trace:
             trace.emit("fire_permission", accepted=accepted, reason=self.fire_gate.reason)
 
     def command_callback(self, message: AimCommand) -> None:
-        # Prevent direct callers as well as ROS topic publishers from bypassing the gate.
-        if getattr(self, "fire_gate", None) is not None:
-            return
         trace = getattr(self, "latency_trace", None)
         if trace:
             trace.new_source(message)
@@ -346,24 +384,83 @@ class SerialBridgeNode(Node):
             if message.valid:
                 self.get_logger().error("拒绝发送非有限数值的瞄准角")
 
+    def write_fire_permission_command(self, now: float) -> None:
+        """Send A5 aim angles plus the independent A6 fire permission frame.
+
+        Aiming is not gated by fire permission: whenever a fresh aim command
+        exists the A5 frame is sent.  A separate A6 frame carries allow=0/1.
+        When no aim command exists nothing is transmitted; the MCU's vision
+        link and permission timeouts then stop firing.
+        """
+        if self.port is None:
+            return
+        ros_ns = self.get_clock().now().nanoseconds
+        if not 0 <= now - self.last_feedback_at <= self.feedback_timeout:
+            self.revoke_fire_permission("feedback_unavailable")
+            return
+        angle_packet = self.command_gate.packet(now, self.command_timeout)
+        if angle_packet is None:
+            if self.permission_active_state:
+                permission_sequence = self.permission_sequence
+                self.permission_sequence = (self.permission_sequence + 1) & 0xFFFF
+                revoke_packet = encode_fire_permission(False, permission_sequence)
+                try:
+                    written = self.port.write(revoke_packet)
+                    if written != len(revoke_packet):
+                        raise serial.SerialTimeoutException(
+                            f"short write: {written}/{len(revoke_packet)} bytes")
+                except (serial.SerialException, OSError) as exc:
+                    self.close_serial(str(exc))
+                    return
+            self.publish_state("command_active", False)
+            self.publish_state("permission_active", False)
+            return
+        permitted = self.fire_gate.packet(now, ros_ns) is not None
+        permission_sequence = self.permission_sequence
+        self.permission_sequence = (self.permission_sequence + 1) & 0xFFFF
+        permission_packet = encode_fire_permission(permitted, permission_sequence)
+        has_tx_event = getattr(self, "tx_event_pub", None) is not None
+        write_started_unix_ns = time.time_ns() if has_tx_event else 0
+        try:
+            written = self.port.write(angle_packet)
+            if written != len(angle_packet):
+                raise serial.SerialTimeoutException(
+                    f"short write: {written}/{len(angle_packet)} bytes")
+            written = self.port.write(permission_packet)
+            if written != len(permission_packet):
+                raise serial.SerialTimeoutException(
+                    f"short write: {written}/{len(permission_packet)} bytes")
+        except (serial.SerialException, OSError) as exc:
+            self.close_serial(str(exc))
+            return
+        self.publish_state("command_active", True)
+        self.publish_state("permission_active", permitted)
+        if has_tx_event:
+            self.tx_event_sequence += 1
+            angles = AIM_COMMAND.unpack(angle_packet)[1:3]
+            payload = dict(
+                schema=1, event_sequence=self.tx_event_sequence,
+                event="host_write_returned", host_monotonic_ns=time.monotonic_ns(),
+                write_started_unix_ns=write_started_unix_ns,
+                write_completed_unix_ns=time.time_ns(),
+                ros_stamp_ns=self.get_clock().now().nanoseconds,
+                command_stamp_ns=self.fire_gate.command_stamp_ns,
+                permission_stamp_ns=self.fire_gate.decision_ns,
+                fire_permission=permitted, permission_sequence=permission_sequence,
+                permission_wire_hex=permission_packet.hex(),
+                yaw_rad=angles[0], pitch_rad=angles[1],
+                bytes_written=len(angle_packet) + len(permission_packet),
+                wire_hex=angle_packet.hex(), transport=self.transport)
+            self.tx_event_pub.publish(String(data=json.dumps(payload, allow_nan=False)))
+
     def write_command(self) -> None:
         if self.receive_only:
             return
         now = time.monotonic()
         if getattr(self, "fire_gate", None) is not None:
-            if (self.last_feedback_mode != self.fire_required_mode
-                    or not 0 <= now - self.last_feedback_at <= self.feedback_timeout):
-                self.revoke_fire_permission("feedback_unavailable_or_wrong_mode")
-                return
-            had_command = self.fire_gate.has_command
-            packet = self.fire_gate.packet(now, self.get_clock().now().nanoseconds)
-            if had_command and packet is None and self.port is not None:
-                try:
-                    self.port.reset_output_buffer()
-                except (serial.SerialException, OSError) as exc:
-                    self.close_serial(str(exc))
-        else:
-            packet = self.command_gate.packet(now, self.command_timeout)
+            self.write_fire_permission_command(now)
+            return
+        packet = self.command_gate.packet(now, self.command_timeout)
         trace = getattr(self, "latency_trace", None)
         if trace:
             trace.expire(time.monotonic_ns())

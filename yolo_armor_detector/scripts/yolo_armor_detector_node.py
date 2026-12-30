@@ -69,7 +69,7 @@ def image_msg_to_bgr(msg: Image) -> np.ndarray:
     step = msg.step or row_bytes
     if step < row_bytes:
         raise ValueError(f"image step too small: {step} < {row_bytes}")
-    raw = np.frombuffer(bytes(msg.data), dtype=np.uint8)
+    raw = np.frombuffer(msg.data, dtype=np.uint8)
     required = msg.height * step
     if raw.size < required:
         raise ValueError(f"image buffer too short: {raw.size} < {required}")
@@ -152,6 +152,156 @@ def resolve_model_path(model_path: str) -> Path:
     if expanded.startswith("$"):
         raise ValueError(f"model environment variable is not set: {model_path}")
     return Path(expanded).expanduser()
+
+
+class DirectOpenVinoPoseBackend:
+    """Low-latency C++ PrePostProcessor OpenVINO backend for YOLOv8-pose on Intel hybrid CPUs."""
+
+    def __init__(self, model_dir: Path, device: str, conf: float, iou: float, max_det: int, agnostic_nms: bool) -> None:
+        from openvino import Core, Layout, Type
+        from openvino.preprocess import ColorFormat, PrePostProcessor
+        import yaml as _yaml
+
+        self.conf = float(conf)
+        self.iou = float(iou)
+        self.max_det = int(max_det)
+        self.agnostic_nms = bool(agnostic_nms)
+        xml_path = model_dir / "model.xml"
+        meta_path = model_dir / "metadata.yaml"
+        self.names = {0: "armor"}
+        if meta_path.exists():
+            meta = _yaml.safe_load(meta_path.read_text(encoding="utf-8")) or {}
+            if isinstance(meta.get("names"), dict):
+                self.names = {int(k): str(v) for k, v in meta["names"].items()}
+
+        core = Core()
+        raw_model = core.read_model(str(xml_path))
+        ishape = raw_model.inputs[0].shape  # [1, 3, H, W]
+        self.inp_h = int(ishape[2])
+        self.inp_w = int(ishape[3])
+
+        ppp = PrePostProcessor(raw_model)
+        ppp.input().tensor().set_element_type(Type.u8).set_layout(Layout("NHWC")).set_color_format(ColorFormat.BGR)
+        ppp.input().preprocess().convert_element_type(Type.f32).convert_color(ColorFormat.RGB).scale([255.0, 255.0, 255.0])
+        ppp.input().model().set_layout(Layout("NCHW"))
+        fused = ppp.build()
+
+        ov_dev = "GPU" if "gpu" in (device or "").lower() else "CPU"
+        if ov_dev == "CPU":
+            try:
+                self.compiled = core.compile_model(
+                    fused,
+                    "CPU",
+                    {
+                        "PERFORMANCE_HINT": "LATENCY",
+                        "SCHEDULING_CORE_TYPE": "PCORE_ONLY",
+                        "ENABLE_HYPER_THREADING": True,
+                    },
+                )
+            except Exception:
+                self.compiled = core.compile_model(fused, "CPU", {"PERFORMANCE_HINT": "LATENCY"})
+        else:
+            self.compiled = core.compile_model(fused, ov_dev, {"PERFORMANCE_HINT": "LATENCY"})
+        self.infer_req = self.compiled.create_infer_request()
+
+    def predict_fast(self, image: np.ndarray):
+        t0 = time.perf_counter()
+        oh, ow = image.shape[:2]
+        ih, iw = self.inp_h, self.inp_w
+        if oh * iw == ow * ih:
+            resized = cv2.resize(image, (iw, ih), interpolation=cv2.INTER_LINEAR)
+            r = ih / float(oh)
+            left = 0
+            top = 0
+        else:
+            r = min(ih / float(oh), iw / float(ow))
+            nh, nw = int(round(oh * r)), int(round(ow * r))
+            dw, dh = (iw - nw) * 0.5, (ih - nh) * 0.5
+            resized = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_LINEAR)
+            top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
+            left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
+            if top or bottom or left or right:
+                resized = cv2.copyMakeBorder(resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+        t1 = time.perf_counter()
+
+        pred = self.infer_req.infer([resized[None, ...]])[0][0]  # (C, N)
+        t2 = time.perf_counter()
+
+        c_dim = pred.shape[0]
+        has_kpts = c_dim >= 17
+        nc = (c_dim - 16) if has_kpts else (c_dim - 4)
+        if nc == 1:
+            scores = pred[4]
+            mask = scores >= self.conf
+            cand = pred[:, mask].T
+            cls_ids = np.zeros((len(cand),), dtype=np.float32)
+            cand_scores = cand[:, 4] if len(cand) else np.empty((0,), dtype=np.float32)
+        else:
+            cls_mat = pred[4 : 4 + nc]
+            cls_ids_all = np.argmax(cls_mat, axis=0)
+            scores = cls_mat[cls_ids_all, np.arange(pred.shape[1])]
+            mask = scores >= self.conf
+            cand = pred[:, mask].T
+            cls_ids = cls_ids_all[mask].astype(np.float32)
+            cand_scores = scores[mask].astype(np.float32)
+
+        if len(cand) == 0:
+            speed = {"preprocess": (t1 - t0) * 1000.0, "inference": (t2 - t1) * 1000.0, "postprocess": (time.perf_counter() - t2) * 1000.0}
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0, 4, 2), dtype=np.float32) if has_kpts else None,
+                np.empty((0, 4), dtype=np.float32) if has_kpts else None,
+                speed,
+            )
+
+        cx, cy, bw, bh = cand[:, 0], cand[:, 1], cand[:, 2], cand[:, 3]
+        x1 = cx - bw * 0.5
+        y1 = cy - bh * 0.5
+        if not self.agnostic_nms and nc > 1:
+            offset = cls_ids * float(max(iw, ih) + 4096)
+            nms_boxes = np.column_stack([x1 + offset, y1 + offset, bw, bh]).tolist()
+        else:
+            nms_boxes = np.column_stack([x1, y1, bw, bh]).tolist()
+
+        keep = cv2.dnn.NMSBoxes(nms_boxes, cand_scores.tolist(), self.conf, self.iou)
+        if len(keep) == 0:
+            speed = {"preprocess": (t1 - t0) * 1000.0, "inference": (t2 - t1) * 1000.0, "postprocess": (time.perf_counter() - t2) * 1000.0}
+            return (
+                np.empty((0, 4), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0, 4, 2), dtype=np.float32) if has_kpts else None,
+                np.empty((0, 4), dtype=np.float32) if has_kpts else None,
+                speed,
+            )
+
+        keep_idx = np.asarray(keep, dtype=np.int32).reshape(-1)[: self.max_det]
+        cand = cand[keep_idx]
+        cand_scores = cand_scores[keep_idx].astype(np.float32)
+        cls_ids = cls_ids[keep_idx]
+
+        inv_r = 1.0 / r
+        bx1 = np.clip((cand[:, 0] - cand[:, 2] * 0.5 - left) * inv_r, 0.0, float(ow))
+        by1 = np.clip((cand[:, 1] - cand[:, 3] * 0.5 - top) * inv_r, 0.0, float(oh))
+        bx2 = np.clip((cand[:, 0] + cand[:, 2] * 0.5 - left) * inv_r, 0.0, float(ow))
+        by2 = np.clip((cand[:, 1] + cand[:, 3] * 0.5 - top) * inv_r, 0.0, float(oh))
+        boxes = np.column_stack([bx1, by1, bx2, by2]).astype(np.float32)
+
+        kpts_xy, kpts_conf = None, None
+        if has_kpts:
+            raw_k = cand[:, 4 + nc : 4 + nc + 12].reshape(-1, 4, 3)
+            kx = (raw_k[:, :, 0] - left) * inv_r
+            ky = (raw_k[:, :, 1] - top) * inv_r
+            zero_mask = (raw_k[:, :, 0] == 0.0) & (raw_k[:, :, 1] == 0.0)
+            kx = np.where(zero_mask, 0.0, np.clip(kx, 0.0, float(ow)))
+            ky = np.where(zero_mask, 0.0, np.clip(ky, 0.0, float(oh)))
+            kpts_xy = np.stack([kx, ky], axis=-1).astype(np.float32)
+            kpts_conf = raw_k[:, :, 2].astype(np.float32)
+
+        speed = {"preprocess": (t1 - t0) * 1000.0, "inference": (t2 - t1) * 1000.0, "postprocess": (time.perf_counter() - t2) * 1000.0}
+        return boxes, cand_scores, cls_ids, kpts_xy, kpts_conf, speed
 
 
 class YoloArmorNode(Node):
@@ -247,8 +397,8 @@ class YoloArmorNode(Node):
             raise ValueError("nms_iou must be in (0, 1] and max_det must be positive")
 
         model_file = resolve_model_path(self.model_path)
-        if not model_file.is_file():
-            raise FileNotFoundError(f"YOLO 模型文件不存在：{model_file}")
+        if not model_file.exists():
+            raise FileNotFoundError(f"YOLO 模型文件或 OpenVINO 目录不存在：{model_file}")
         try:
             from ultralytics import YOLO
         except ImportError as exc:
@@ -258,7 +408,19 @@ class YoloArmorNode(Node):
             ) from exc
 
         self.get_logger().info(f"Loading YOLO model: {model_file}")
-        self.model = YOLO(str(model_file))
+        self.direct_ov: Optional[DirectOpenVinoPoseBackend] = None
+        if model_file.is_dir() and (model_file / "model.xml").exists():
+            self.direct_ov = DirectOpenVinoPoseBackend(
+                model_file, self.device, self.conf, self.nms_iou, self.max_det, self.agnostic_nms
+            )
+            self.model = self.direct_ov
+            self.get_logger().info(
+                f"DirectOpenVinoPoseBackend enabled ({self.direct_ov.inp_h}x{self.direct_ov.inp_w}, PCORE_ONLY)"
+            )
+        elif model_file.is_dir():
+            self.model = YOLO(str(model_file), task="pose")
+        else:
+            self.model = YOLO(str(model_file))
         if self.stability_trace:
             self.stability_trace.context.update(model=str(model_file),class_names=self.model.names,
                 type_strategy=self.type_strategy,armor_number=self.armor_number,
@@ -281,7 +443,10 @@ class YoloArmorNode(Node):
             if self.device:
                 warmup_kwargs["device"] = self.device
             try:
-                self.model.predict(**warmup_kwargs)
+                if self.direct_ov is not None:
+                    self.direct_ov.predict_fast(np.zeros((1080, 1440, 3), dtype=np.uint8))
+                else:
+                    self.model.predict(**warmup_kwargs)
                 self.get_logger().info("YOLO warmup complete")
             except Exception as exc:  # noqa: BLE001 - inference backend errors vary
                 self.get_logger().warning(f"YOLO warmup failed; continuing: {exc}")
@@ -702,12 +867,19 @@ class YoloArmorNode(Node):
         }
         if self.device:
             kwargs["device"] = self.device
+        direct_out = None
         try:
             if trace:
                 trace.record("predict_start")
-            result = self.model.predict(**kwargs)[0]
-            if trace:
-                trace.record("predict_end", **{f"framework_{k}_ms": v for k,v in result.speed.items()})
+            if self.direct_ov is not None:
+                direct_out = self.direct_ov.predict_fast(image)
+                result = None
+                if trace:
+                    trace.record("predict_end", **{f"framework_{k}_ms": v for k, v in direct_out[5].items()})
+            else:
+                result = self.model.predict(**kwargs)[0]
+                if trace:
+                    trace.record("predict_end", **{f"framework_{k}_ms": v for k,v in result.speed.items()})
         except Exception as exc:  # noqa: BLE001 - inference backend errors vary
             self.get_logger().error(f"YOLO inference failed: {exc}")
             if self.raw_track_latch is not None:
@@ -733,10 +905,17 @@ class YoloArmorNode(Node):
             else set()
         )
 
-        if result.boxes is not None:
-            boxes = result.boxes.xyxy.cpu().numpy()
-            confidences = result.boxes.conf.cpu().numpy()
-            classes = result.boxes.cls.cpu().numpy() if stability else None
+        has_detections = (len(direct_out[0]) > 0) if direct_out is not None else (result.boxes is not None)
+        if has_detections:
+            if direct_out is not None:
+                boxes, confidences, _cls_arr, _kpts_xy, _kpts_conf, _ = direct_out
+                classes = _cls_arr if stability else None
+            else:
+                boxes = result.boxes.xyxy.cpu().numpy()
+                confidences = result.boxes.conf.cpu().numpy()
+                classes = result.boxes.cls.cpu().numpy() if stability else None
+                _kpts_xy = None
+                _kpts_conf = None
             detection_count = len(boxes)
 
             if self.type_strategy in TRACK_LATCH_STRATEGIES:
@@ -775,13 +954,17 @@ class YoloArmorNode(Node):
                         self.draw_raw_result(
                             annotated, raw_result, float(confidence), armor
                         )
-            elif result.keypoints is not None:
-                keypoints = result.keypoints.xy.cpu().numpy()
-                keypoint_conf = (
-                    result.keypoints.conf.cpu().numpy()
-                    if result.keypoints.conf is not None
-                    else None
-                )
+            elif (direct_out is not None and _kpts_xy is not None) or (result is not None and result.keypoints is not None):
+                if direct_out is not None:
+                    keypoints = _kpts_xy
+                    keypoint_conf = _kpts_conf
+                else:
+                    keypoints = result.keypoints.xy.cpu().numpy()
+                    keypoint_conf = (
+                        result.keypoints.conf.cpu().numpy()
+                        if result.keypoints.conf is not None
+                        else None
+                    )
                 for index, (box, confidence, points) in enumerate(
                     zip(boxes, confidences, keypoints)
                 ):

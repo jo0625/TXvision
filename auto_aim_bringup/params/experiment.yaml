@@ -7,11 +7,14 @@ experiment:
     start_motion: false
     start_rviz: false
     start_plotjuggler: false
-    detector_python: ../.venv/bin/python
-    model_path: deployment/yolo_v8_gray140_candidate_20260826/model.pt
+    record_rosbag: true
+    enable_fire: true
+    detector_python: ../../.venv/bin/python
+    model_path: deployment/yolo_v8_gray140_candidate_20260826/model_384x512_openvino_model
+    detector_device: "intel:cpu"
     camera_params: hik_camera/config/camera_params.yaml
     detector_params: auto_aim_bringup/params/yolo_detector_params_v8_frozen_candidate.yaml
-    single_armor_template: ../outputs/single_armor_test_20261113/rm_auto_aim/tools/single_armor_test
+    single_armor_template: tools/single_armor_test
 serial_bridge:
   ros__parameters:
     port: /dev/ttyACM0
@@ -21,42 +24,55 @@ serial_bridge:
     command_rate: 200.0
     command_timeout: 0.1
     feedback_timeout: 0.2
-    require_fire_permission: false
+    require_fire_permission: true
+    fire_permission_topic: /fire_control/decision
+    fire_permission_timeout: 0.1
+    fire_command_max_age: 0.2
+    fire_required_mode: 6
+    fire_command_frame: controller_joint_targets_preview
     publish_diagnostics: true
     latency_protocol: legacy
 armor_tracker:
   ros__parameters:
     target_frame: odom
-    max_armor_distance: 10.0
+    max_armor_distance: 5.5
     tracker:
       motion_model: rotating
+      stationary_center: true
       max_match_distance: 0.35
       temp_lost_match_distance_growth: 2.5
       temp_lost_max_match_distance: 0.60
       max_match_yaw_diff: 0.85
       tracking_thres: 5
-      lost_time_thres: 0.3
+      lost_time_thres: 0.75
     ekf:
-      sigma2_q_xyz_max: 0.05
-      sigma2_q_xyz_min: 0.01
-      sigma2_q_yaw_max: 8.0
-      sigma2_q_yaw_min: 3.0
-      sigma2_q_r: 20.0
+      sigma2_q_xyz_max: 0.002
+      sigma2_q_xyz_min: 0.0005
+      sigma2_q_yaw_max: 20.0
+      sigma2_q_yaw_min: 5.0
+      sigma2_q_r: 2.0
       r_xyz_factor: 0.05
       r_xyz_min: 0.0004
-      r_yaw: 0.005
+      r_yaw: 0.02
 aimer:
   ros__parameters:
     aim_frame: pitch_joint
-    prediction_time: 0.06
-    anti_spin_v_yaw_thres: 1.2
-    anti_spin_max_track_angle_deg: 0.0
+    prediction_time: 0.115
+    stationary_center: true
+    anti_spin_height_mode: all
+    anti_spin_v_yaw_thres: 0.4
+    anti_spin_max_track_angle_deg: 0.5
+    anti_spin_fire_window_deg: 10.5
+    anti_spin_align_hold_deg: 1.8
+    yaw_offset_deg: 0.0
+    pitch_offset_deg: 0.0
     projectile_speed: 14.7
     ballistics_enabled: true
     publish_diagnostics: true
+    latency_compensation: true
 experiment_telemetry:
   ros__parameters:
     observation_timeout: 1.0
 hik_camera:
   ros__parameters:
-    frame_rate: 240.0
+    frame_rate: 200.0

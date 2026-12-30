@@ -64,7 +64,13 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   // Tracker
   double max_match_distance = this->declare_parameter("tracker.max_match_distance", 0.15);
   double max_match_yaw_diff_ = this->declare_parameter("tracker.max_match_yaw_diff", 1.0);
-  tracker_ = std::make_unique<Tracker>(max_match_distance, max_match_yaw_diff_);
+  const auto motion_model = declare_parameter<std::string>("tracker.motion_model", "rotating");
+  if (motion_model != "rotating" && motion_model != "single_armor") {
+    throw std::invalid_argument("tracker.motion_model must be rotating or single_armor");
+  }
+  const bool single_armor = motion_model == "single_armor";
+  tracker_ = std::make_unique<Tracker>(max_match_distance, max_match_yaw_diff_, single_armor);
+  RCLCPP_INFO(get_logger(), "Tracker motion model: %s", motion_model.c_str());
   tracker_->temp_lost_match_distance_growth =
     declare_parameter("tracker.temp_lost_match_distance_growth", 2.5);
   tracker_->temp_lost_max_match_distance =
@@ -84,6 +90,8 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   tracker_->tracking_thres = this->declare_parameter("tracker.tracking_thres", 5);
   tracker_->lost_time_thres = this->declare_parameter("tracker.lost_time_thres", 0.3);
   max_dt_ = this->declare_parameter("tracker.max_dt", 0.2);
+  stationary_center_ = this->declare_parameter("tracker.stationary_center", false) && !single_armor;
+  tracker_->stationary_center = stationary_center_;
   if (!isPositiveFiniteDt(tracker_->lost_time_thres)) {
     throw std::invalid_argument(
       "tracker.lost_time_thres must be finite and greater than zero seconds");
@@ -99,25 +107,33 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   // f - Process function
   auto f = [this](const Eigen::VectorXd & x) {
     Eigen::VectorXd x_new = x;
-    x_new(0) += x(1) * dt_;
-    x_new(2) += x(3) * dt_;
-    x_new(4) += x(5) * dt_;
+    if (!stationary_center_) {
+      x_new(0) += x(1) * dt_;
+      x_new(2) += x(3) * dt_;
+      x_new(4) += x(5) * dt_;
+    } else {
+      x_new(1) = 0.0;
+      x_new(3) = 0.0;
+      x_new(5) = 0.0;
+    }
     x_new(6) += x(7) * dt_;
     return x_new;
   };
   // J_f - Jacobian of process function
   auto j_f = [this](const Eigen::VectorXd &) {
     Eigen::MatrixXd f(9, 9);
+    const double pos_dt = stationary_center_ ? 0.0 : dt_;
+    const double vel_keep = stationary_center_ ? 0.0 : 1.0;
     // clang-format off
-    f <<  1,   dt_, 0,   0,   0,   0,   0,   0,   0,
-          0,   1,   0,   0,   0,   0,   0,   0,   0,
-          0,   0,   1,   dt_, 0,   0,   0,   0,   0, 
-          0,   0,   0,   1,   0,   0,   0,   0,   0,
-          0,   0,   0,   0,   1,   dt_, 0,   0,   0,
-          0,   0,   0,   0,   0,   1,   0,   0,   0,
-          0,   0,   0,   0,   0,   0,   1,   dt_, 0,
-          0,   0,   0,   0,   0,   0,   0,   1,   0,
-          0,   0,   0,   0,   0,   0,   0,   0,   1;
+    f <<  1,   pos_dt,   0,   0,        0,   0,        0,   0,   0,
+          0,   vel_keep, 0,   0,        0,   0,        0,   0,   0,
+          0,   0,        1,   pos_dt,   0,   0,        0,   0,   0,
+          0,   0,        0,   vel_keep, 0,   0,        0,   0,   0,
+          0,   0,        0,   0,        1,   pos_dt,   0,   0,   0,
+          0,   0,        0,   0,        0,   vel_keep, 0,   0,   0,
+          0,   0,        0,   0,        0,   0,        1,   dt_, 0,
+          0,   0,        0,   0,        0,   0,        0,   1,   0,
+          0,   0,        0,   0,        0,   0,        0,   0,   1;
     // clang-format on
     return f;
   };
@@ -154,14 +170,16 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
     double vx = x_p(1), vy = x_p(3), v_yaw = x_p(7);
     double dx = pow(pow(vx, 2) + pow(vy, 2), 0.5);
     double dy = abs(v_yaw);
-    const double xyz_max = get_parameter("ekf.sigma2_q_xyz_max").as_double();
-    const double xyz_min = get_parameter("ekf.sigma2_q_xyz_min").as_double();
-    const double yaw_max = get_parameter("ekf.sigma2_q_yaw_max").as_double();
-    const double yaw_min = get_parameter("ekf.sigma2_q_yaw_min").as_double();
-    const double position_variance = exp(-dy) * (xyz_max - xyz_min) + xyz_min;
-    const double yaw_variance = exp(-dx) * (yaw_max - yaw_min) + yaw_min;
-    return makeProcessNoiseMatrix(
-      dt_, position_variance, yaw_variance, get_parameter("ekf.sigma2_q_r").as_double());
+    const double position_variance = exp(-dy) * (s2qxyz_max_ - s2qxyz_min_) + s2qxyz_min_;
+    const double yaw_variance = exp(-dx) * (s2qyaw_max_ - s2qyaw_min_) + s2qyaw_min_;
+    Eigen::MatrixXd q = makeProcessNoiseMatrix(dt_, position_variance, yaw_variance, s2qr_);
+    if (stationary_center_) {
+      const double pos_q = std::max(1e-6, s2qxyz_min_) * dt_;
+      q.block<2, 2>(0, 0) << pos_q, 0.0, 0.0, 1e-12;
+      q.block<2, 2>(2, 2) << pos_q, 0.0, 0.0, 1e-12;
+      q.block<2, 2>(4, 4) << pos_q, 0.0, 0.0, 1e-12;
+    }
+    return q;
   };
   // update_R - measurement noise covariance matrix
   r_xyz_factor = declare_parameter("ekf.r_xyz_factor", 0.05);
@@ -171,36 +189,21 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("ekf.r_xyz_min must be a finite, positive variance in m^2");
   }
   auto u_r = [this](const Eigen::VectorXd & z) {
-    return makeMeasurementNoiseMatrix(
-      z, get_parameter("ekf.r_xyz_factor").as_double(), get_parameter("ekf.r_xyz_min").as_double(),
-      get_parameter("ekf.r_yaw").as_double());
+    return makeMeasurementNoiseMatrix(z, r_xyz_factor, r_xyz_min, r_yaw);
   };
-  noise_parameter_callback_ =
-    add_on_set_parameters_callback([](const std::vector<rclcpp::Parameter> & parameters) {
-      rcl_interfaces::msg::SetParametersResult result;
-      result.successful = true;
-      for (const auto & p : parameters) {
-        const auto & name = p.get_name();
-        if (
-          name == "ekf.r_xyz_factor" || name == "ekf.r_xyz_min" || name == "ekf.r_yaw" ||
-          name == "ekf.sigma2_q_xyz_max" || name == "ekf.sigma2_q_xyz_min" ||
-          name == "ekf.sigma2_q_yaw_max" || name == "ekf.sigma2_q_yaw_min" ||
-          name == "ekf.sigma2_q_r") {
-          const double value = p.as_double();
-          const bool positive = name == "ekf.r_xyz_min" || name == "ekf.r_yaw";
-          if (!std::isfinite(value) || value < 0.0 || (positive && value == 0.0)) {
-            result.successful = false;
-            result.reason = name + "：协方差必须有限且非负，R 对角方差必须大于零";
-            break;
-          }
-        }
-      }
-      return result;
-    });
   // P - error estimate covariance matrix
-  Eigen::DiagonalMatrix<double, 9> p0;
-  p0.setIdentity();
-  tracker_->ekf = ExtendedKalmanFilter{f, h, j_f, j_h, u_q, u_r, p0};
+  Eigen::MatrixXd p0 = Eigen::MatrixXd::Identity(9, 9);
+  if (stationary_center_) {
+    // Stationary base: zero initial linear velocity variance; high v_yaw variance for fast spin lock
+    p0.diagonal() << 0.02, 1e-9, 0.02, 1e-9, 0.02, 1e-9, 0.04, 25.0, 0.01;
+  }
+  if (single_armor) {
+    // The rotating model's translation Q at zero angular velocity is sigma2_q_xyz_max.
+    tracker_->ekf =
+      makeSingleArmorFilter([this]() { return dt_; }, s2qxyz_max_, r_xyz_factor, r_xyz_min);
+  } else {
+    tracker_->ekf = ExtendedKalmanFilter{f, h, j_f, j_h, u_q, u_r, p0};
+  }
 
   // Reset tracker service
   using std::placeholders::_1;

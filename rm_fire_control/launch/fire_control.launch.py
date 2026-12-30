@@ -24,5 +24,6 @@ def generate_launch_description():
              parameters=[config, {"port": LaunchConfiguration("port"),
                                   "require_fire_permission": True, "receive_only": False,
                                   "publish_diagnostics": ParameterValue(
-                                      LaunchConfiguration("publish_diagnostics"), value_type=bool)}]),
+                                      LaunchConfiguration("publish_diagnostics"), value_type=bool)}],
+             remappings=[("/serial_bridge/aim_command", "/controller_command_preview/command")]),
     ])

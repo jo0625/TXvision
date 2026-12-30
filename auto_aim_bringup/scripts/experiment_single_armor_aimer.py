@@ -37,6 +37,20 @@ def make_aimer_class(template):
                     if not math.isfinite(value) or not 0.0 <= value < 45.0:
                         return SetParametersResult(
                             successful=False, reason='反陀螺跟板角窗必须在 [0, 45) 度范围内')
+                elif parameter.name == 'anti_spin_fire_window_deg':
+                    value = parameter.value
+                    if not math.isfinite(value) or not 0.0 <= value <= 45.0:
+                        return SetParametersResult(
+                            successful=False, reason='点射开火相位半窗必须在 [0, 45] 度范围内')
+                elif parameter.name == 'anti_spin_height_mode':
+                    if parameter.value not in ('all', 'low_only', 'high_only'):
+                        return SetParametersResult(
+                            successful=False, reason='高低板策略必须为 all、low_only 或 high_only')
+                elif parameter.name in ('yaw_offset_deg', 'pitch_offset_deg'):
+                    value = parameter.value
+                    if not math.isfinite(value) or abs(value) > 25.0:
+                        return SetParametersResult(
+                            successful=False, reason='准星微调补偿必须在 [-25, 25] 度范围内')
             return SetParametersResult(successful=True)
 
         def target_callback(self, target):

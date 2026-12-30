@@ -168,7 +168,8 @@ class ExperimentTelemetry(Node):
         if message.data == self.conversion_state:
             return
         self.conversion_state = message.data
-        if message.data == 'invalid_input_command' and not self.target_tracking:
+        if message.data == 'invalid_input_command' and (
+                not self.target_tracking or self.solution_reason == 'anti_spin_gap_hold'):
             return
         reasons = {
             'waiting_for_data': '等待目标角和串口反馈',
@@ -205,6 +206,8 @@ class ExperimentTelemetry(Node):
         if self.expect['solution'] and not self.solution_valid:
             if self.solution_reason == 'target_timeout':
                 issues.append('目标数据超时，请检查检测/跟踪帧率和图像传输延迟')
+            elif self.solution_reason == 'anti_spin_gap_hold':
+                waiting.append('已锁中心择机点射中（空档自动停火待板）')
             elif self.solution_reason not in ('waiting_for_data', 'not_tracking'):
                 issues.append(f'瞄准解算失败：{self.solution_reason}')
             elif not waiting:

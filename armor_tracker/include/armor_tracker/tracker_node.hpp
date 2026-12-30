@@ -74,9 +74,8 @@ private:
   double s2qxyz_max_, s2qxyz_min_, s2qyaw_max_, s2qyaw_min_, s2qr_;
   double r_xyz_factor, r_xyz_min, r_yaw;
   double max_dt_;
+  bool stationary_center_{false};
   std::unique_ptr<Tracker> tracker_;
-
-  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr noise_parameter_callback_;
 
   // Reset tracker service
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_tracker_srv_;

@@ -103,6 +103,8 @@ class RotatingPlateSelector:
         anti_spin_v_yaw_thres: float = 1.2,
         anti_spin_exit_ratio: float = 0.7,
         anti_spin_max_track_angle_rad: float = 0.0,
+        stationary_center: bool = False,
+        anti_spin_height_mode: str = "all",
     ) -> None:
         self.switch_hysteresis_rad = switch_hysteresis_rad
         self.switch_upstream_bias_rad = switch_upstream_bias_rad
@@ -113,6 +115,9 @@ class RotatingPlateSelector:
         self.anti_spin_v_yaw_thres = anti_spin_v_yaw_thres
         self.anti_spin_exit_ratio = anti_spin_exit_ratio
         self.anti_spin_max_track_angle_rad = anti_spin_max_track_angle_rad
+        self.stationary_center = stationary_center
+        self.anti_spin_height_mode = anti_spin_height_mode
+        self.last_selected_phase_rad: float = 0.0
         self.state: Optional[PlateLockState] = None
 
     def reset(self) -> None:
@@ -134,9 +139,14 @@ class RotatingPlateSelector:
         frame_id: str,
         stamp_s: float,
     ) -> tuple[list[Point3], Point3, int, float, bool]:
+        effective_velocity = (
+            Point3(0.0, 0.0, 0.0)
+            if (armor_count != 1 and self.stationary_center)
+            else velocity
+        )
         candidates = reconstruct_armor_points(
             center,
-            velocity,
+            effective_velocity,
             yaw,
             yaw_velocity,
             armor_count,
@@ -146,12 +156,13 @@ class RotatingPlateSelector:
             prediction_time,
         )
         if armor_count == 1:
+            self.last_selected_phase_rad = 0.0
             return candidates, candidates[0], 0, 0.0, False
 
         predicted_center = Point3(
-            center.x + velocity.x * prediction_time,
-            center.y + velocity.y * prediction_time,
-            center.z + velocity.z * prediction_time,
+            center.x + effective_velocity.x * prediction_time,
+            center.y + effective_velocity.y * prediction_time,
+            center.z + effective_velocity.z * prediction_time,
         )
         predicted_yaw = yaw + yaw_velocity * prediction_time
         dx = predicted_center.x - origin.x
@@ -189,13 +200,27 @@ class RotatingPlateSelector:
             phases.append(phase)
             scores.append(abs(phase + bias))
 
-        best_index = min(range(armor_count), key=scores.__getitem__)
+        eligible_indices = list(range(armor_count))
+        if (
+            anti_spin_active
+            and armor_count == 4
+            and self.anti_spin_height_mode in ("low_only", "high_only")
+            and abs(dz) > 0.015
+        ):
+            # Even indices (0, 2) are at z = center.z; odd indices (1, 3) are at z = center.z + dz.
+            # This mapping is invariant across Tracker::handleArmorJump swaps where dz flips sign!
+            even_is_low = dz >= 0.0
+            want_low = self.anti_spin_height_mode == "low_only"
+            use_even = even_is_low if want_low else (not even_is_low)
+            eligible_indices = [0, 2] if use_even else [1, 3]
+
+        best_index = min(eligible_indices, key=scores.__getitem__)
         if same_track and self.state is not None:
             dt = stamp_s - self.state.stamp_s
             if 0.0 <= dt <= 0.3:
                 expected_yaw = self.state.armor_yaw + yaw_velocity * dt
                 locked_index = min(
-                    range(armor_count),
+                    eligible_indices,
                     key=lambda idx: abs(shortest_angular_distance(expected_yaw, armor_yaws[idx])),
                 )
                 if (
@@ -205,6 +230,7 @@ class RotatingPlateSelector:
                     best_index = locked_index
 
         selected_phase = phases[best_index]
+        self.last_selected_phase_rad = selected_phase
         selected_armor_yaw = armor_yaws[best_index]
         use_first_pair = armor_count != 4 or best_index % 2 == 0
         radius = radius_1 if use_first_pair else radius_2
