@@ -1,0 +1,23 @@
+armor_tracker:
+  ros__parameters:
+    target_frame: odom
+    max_armor_distance: 5.5
+    tracker:
+      motion_model: rotating
+      stationary_center: true
+      max_match_distance: 0.35
+      temp_lost_match_distance_growth: 2.5
+      temp_lost_max_match_distance: 0.60
+      max_match_yaw_diff: 0.85
+      tracking_thres: 5
+      lost_time_thres: 0.75
+    ekf:
+      sigma2_q_xyz_max: 0.002
+      sigma2_q_xyz_min: 0.0005
+      sigma2_q_yaw_max: 20.0
+      sigma2_q_yaw_min: 5.0
+      sigma2_q_r: 2.0
+      # Tuned for 2026-11-21 84-image calibrated intrinsics + slant PnP yaw tolerance
+      r_xyz_factor: 0.05
+      r_xyz_min: 0.0004
+      r_yaw: 0.02

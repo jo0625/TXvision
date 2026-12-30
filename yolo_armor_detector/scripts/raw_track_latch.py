@@ -316,6 +316,76 @@ def _object_points(armor_type: str) -> np.ndarray:
     )
 
 
+_R_OPT_TO_CAM = np.asarray(
+    [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]],
+    dtype=np.float64,
+)
+
+
+def _select_ippe_physical_solution(
+    rvecs: tuple[np.ndarray, ...],
+    tvecs: tuple[np.ndarray, ...],
+    object_points: np.ndarray,
+    semantic_points: np.ndarray,
+    camera_matrix: np.ndarray,
+    distortion: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
+    """Select the physically upright IPPE planar root instead of its mirror reflection."""
+    candidates = []
+    for idx in range(min(2, len(rvecs))):
+        rv = np.asarray(rvecs[idx], dtype=np.float64).reshape(3, 1)
+        tv = np.asarray(tvecs[idx], dtype=np.float64).reshape(3, 1)
+        pos = tv.reshape(3).astype(float)
+        projected, _ = cv2.projectPoints(
+            object_points, rv, tv, camera_matrix, distortion
+        )
+        proj_pnp = projected.reshape(4, 2)
+        proj_sem = np.asarray(
+            [proj_pnp[1], proj_pnp[0], proj_pnp[3], proj_pnp[2]],
+            dtype=np.float32,
+        )
+        pt_errs = np.linalg.norm(proj_sem - semantic_points, axis=1)
+        mean_err = float(np.mean(pt_errs))
+        max_err = float(np.max(pt_errs))
+
+        pose_valid = bool(
+            np.isfinite(pos).all()
+            and np.isfinite(rv).all()
+            and pos[2] > 0.0
+        )
+        cam_pitch_deg = 0.0
+        upright = False
+        if pose_valid:
+            rmat, _ = cv2.Rodrigues(rv)
+            rcam = _R_OPT_TO_CAM @ rmat
+            sy = math.hypot(float(rcam[0, 0]), float(rcam[1, 0]))
+            cam_pitch_deg = math.degrees(math.atan2(-float(rcam[2, 0]), sy))
+            upright = bool(rcam[0, 0] > 0.0 and rcam[2, 2] > 0.3)
+        candidates.append(
+            (rv, tv, proj_sem, pt_errs, mean_err, max_err, pose_valid, upright, cam_pitch_deg)
+        )
+
+    c0 = candidates[0]
+    if len(candidates) < 2:
+        return c0[0], c0[1], c0[2], c0[3], c0[4], c0[5]
+
+    c1 = candidates[1]
+    if (
+        c1[6]
+        and c1[7]
+        and c1[4] <= MAX_MEAN_REPROJECTION_ERROR_PX
+        and (not c0[6] or not c0[7] or (c1[4] - c0[4]) <= 3.5)
+    ):
+        if not c0[6] or not c0[7]:
+            return c1[0], c1[1], c1[2], c1[3], c1[4], c1[5]
+        # True RM armor leans top-edge away (+15 deg upward face), which yields the larger
+        # cam_pitch_deg of the two IPPE reflection roots even at large lateral slant.
+        if c1[8] > c0[8] + 2.0:
+            return c1[0], c1[1], c1[2], c1[3], c1[4], c1[5]
+
+    return c0[0], c0[1], c0[2], c0[3], c0[4], c0[5]
+
+
 def solve_light_pnp(
     points: np.ndarray,
     armor_type: str,
@@ -331,13 +401,14 @@ def solve_light_pnp(
     try:
         if PNP_START_TIMING_SINK is not None:
             PNP_START_TIMING_SINK()
-        success, rvec, tvec = cv2.solvePnP(
+        ok_count, rvecs, tvecs, _ = cv2.solvePnPGeneric(
             object_points,
             image_points,
             camera_matrix,
             distortion,
             flags=cv2.SOLVEPNP_IPPE,
         )
+        success = bool(ok_count and len(rvecs) > 0)
         if PNP_TIMING_SINK is not None:
             PNP_TIMING_SINK(success)
     except cv2.error as exc:
@@ -347,19 +418,13 @@ def solve_light_pnp(
     if not success:
         return {"solved": False, "valid": False, "failure_reason": "pnp_failed"}
 
+    rvec, tvec, projected_semantic, point_errors, mean_error, max_error = (
+        _select_ippe_physical_solution(
+            rvecs, tvecs, object_points, semantic_points, camera_matrix, distortion
+        )
+    )
     position = tvec.reshape(3).astype(float)
     distance = float(np.linalg.norm(position))
-    projected, _ = cv2.projectPoints(
-        object_points, rvec, tvec, camera_matrix, distortion
-    )
-    projected_pnp = projected.reshape(4, 2)
-    projected_semantic = np.asarray(
-        [projected_pnp[1], projected_pnp[0], projected_pnp[3], projected_pnp[2]],
-        dtype=np.float32,
-    )
-    point_errors = np.linalg.norm(projected_semantic - semantic_points, axis=1)
-    mean_error = float(np.mean(point_errors))
-    max_error = float(np.max(point_errors))
 
     failure_reason = ""
     if not np.isfinite(position).all():

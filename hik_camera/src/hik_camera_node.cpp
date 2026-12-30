@@ -31,6 +31,7 @@ public:
     image_topic_ = declare_parameter("image_topic", "/image_raw");
     camera_info_topic_ = declare_parameter("camera_info_topic", "/camera_info");
     frame_rate_ = declare_parameter("frame_rate", 60.0);
+    adc_bit_depth_ = declare_parameter("adc_bit_depth", 0);
     exposure_time_us_ = declare_parameter("exposure_time_us", 5000.0);
     gain_db_ = declare_parameter("gain_db", 8.0);
     grab_timeout_ms_ = declare_parameter("grab_timeout_ms", 1000);
@@ -152,6 +153,14 @@ private:
     device_open_ = true;
 
     require_ok(MV_CC_SetEnumValue(handle_, "TriggerMode", 0), "set TriggerMode=Off");
+    if (adc_bit_depth_ >= 0) {
+      warn_if_failed(
+        MV_CC_SetEnumValue(handle_, "ADCBitDepth", static_cast<unsigned int>(adc_bit_depth_)),
+        "set ADCBitDepth");
+    }
+    warn_if_failed(
+      MV_CC_SetEnumValue(handle_, "DeviceLinkThroughputLimitMode", 0),
+      "set DeviceLinkThroughputLimitMode=Off");
     warn_if_failed(
       MV_CC_SetEnumValue(handle_, "PixelFormat", PixelType_Gvsp_BayerRG8),
       "set PixelFormat=BayerRG8");
@@ -175,10 +184,13 @@ private:
     if (!stability_trace_path_.empty()) {
       record_configuration("start");
     }
+    MVCC_FLOATVALUE resulting_fps{};
+    MV_CC_GetFloatValue(handle_, "ResultingFrameRate", &resulting_fps);
     RCLCPP_INFO(
       get_logger(),
-      "Camera opened: model=%s serial=%s frame_rate=%.1f exposure=%.1fus gain=%.1fdB",
-      selected_model.c_str(), selected_serial.c_str(), frame_rate_, exposure_time_us_, gain_db_);
+      "Camera opened: model=%s serial=%s req_fps=%.1f resulting_fps=%.1f adc=%d exposure=%.1fus gain=%.1fdB",
+      selected_model.c_str(), selected_serial.c_str(), frame_rate_, resulting_fps.fCurValue,
+      adc_bit_depth_, exposure_time_us_, gain_db_);
   }
 
   void grab_loop()
@@ -455,6 +467,7 @@ private:
   std::string camera_name_;
   std::string camera_info_url_;
   double frame_rate_{60.0};
+  int adc_bit_depth_{0};
   double exposure_time_us_{5000.0};
   double gain_db_{8.0};
   int grab_timeout_ms_{1000};

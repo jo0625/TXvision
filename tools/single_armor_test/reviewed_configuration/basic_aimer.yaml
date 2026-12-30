@@ -1,0 +1,27 @@
+aimer:
+  ros__parameters:
+    input_topic: /tracker/target
+    output_topic: /aimer/aim_command
+    aim_frame: gimbal_link
+    target_timeout: 0.2
+    check_period: 0.02
+    tf_timeout: 0.02
+    prediction_time: 0.115
+    stationary_center: true
+    anti_spin_height_mode: all
+    anti_spin_v_yaw_thres: 0.4
+    anti_spin_max_track_angle_deg: 0.5
+    anti_spin_fire_window_deg: 10.5
+    anti_spin_align_hold_deg: 1.8
+    yaw_offset_deg: 0.0
+    pitch_offset_deg: 0.0
+    latency_compensation: true
+    minimum_forward: 0.05
+    minimum_distance: 0.1
+    ballistics_enabled: true
+    gravity_frame: odom
+    muzzle_frame: muzzle
+    speed_calibration_file: ""
+    projectile_speed_source: impact_estimate
+    projectile_speed: 14.7
+    gravity: 9.81

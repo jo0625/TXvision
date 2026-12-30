@@ -55,7 +55,7 @@ class Trace:
 
 def make_bridge(trace):
     import windows_duplex
-    from protocol import FeedbackParser
+    from protocol import FeedbackFrame, FeedbackParser
     from serial_bridge_node import SerialBridgeNode
 
     parser = FeedbackParser()
@@ -69,6 +69,8 @@ def make_bridge(trace):
         start, end = event["windows_read_start_us"], event["windows_read_end_us"]
         trace.rows["windows_chunk"].append([now, start, end, len(event["data"]), len(frames)])
         for frame in frames:
+            if not isinstance(frame, FeedbackFrame):
+                continue  # 0xC5 diagnostic frames are not pose feedback.
             trace.rows["windows_frame"].append([now, start, end, frame.sequence, frame.mcu_timestamp_ms])
 
     class TimedTransport(windows_duplex.WindowsSerialDuplex):

@@ -9,7 +9,7 @@ fire_permission_preview:
     required_mode: 6
     max_age: 0.2
     max_pair_skew: 0.1
-    yaw_tolerance_deg: 1.0
-    pitch_tolerance_deg: 1.0
-    settle_time: 0.15
-    min_samples: 3
+    yaw_tolerance_deg: 1.5
+    pitch_tolerance_deg: 1.2
+    settle_time: 0.03
+    min_samples: 2

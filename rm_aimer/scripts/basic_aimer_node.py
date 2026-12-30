@@ -20,7 +20,7 @@ from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from rcl_interfaces.msg import SetParametersResult
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 import tf2_geometry_msgs  # Registers PointStamped conversions with tf2.
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -58,6 +58,9 @@ class BasicAimerNode(Node):
         self.prediction_time = float(
             self.declare_parameter("prediction_time", 0.0).value
         )
+        self.latency_compensation = bool(
+            self.declare_parameter("latency_compensation", False).value
+        )
         self.switch_hysteresis_deg = float(
             self.declare_parameter("switch_hysteresis_deg", 14.0).value
         )
@@ -73,6 +76,32 @@ class BasicAimerNode(Node):
         self.anti_spin_max_track_angle_deg = float(
             self.declare_parameter("anti_spin_max_track_angle_deg", 0.0).value
         )
+        self.stationary_center = bool(
+            self.declare_parameter("stationary_center", False).value
+        )
+        self.anti_spin_height_mode = str(
+            self.declare_parameter("anti_spin_height_mode", "all").value
+        )
+        if self.anti_spin_height_mode not in ("all", "low_only", "high_only"):
+            raise ValueError("anti_spin_height_mode must be all, low_only, or high_only")
+        self.anti_spin_fire_window_deg = float(
+            self.declare_parameter("anti_spin_fire_window_deg", 0.0).value
+        )
+        self.anti_spin_align_hold_deg = float(
+            self.declare_parameter("anti_spin_align_hold_deg", 1.8).value
+        )
+        self.yaw_offset_deg = float(
+            self.declare_parameter("yaw_offset_deg", 0.0).value
+        )
+        self.pitch_offset_deg = float(
+            self.declare_parameter("pitch_offset_deg", 0.0).value
+        )
+        if not math.isfinite(self.anti_spin_fire_window_deg) or not 0.0 <= self.anti_spin_fire_window_deg <= 45.0:
+            raise ValueError("anti_spin_fire_window_deg must be in [0, 45]")
+        if not math.isfinite(self.anti_spin_align_hold_deg) or self.anti_spin_align_hold_deg <= 0.0:
+            raise ValueError("anti_spin_align_hold_deg must be positive")
+        if not (math.isfinite(self.yaw_offset_deg) and math.isfinite(self.pitch_offset_deg)):
+            raise ValueError("yaw_offset_deg and pitch_offset_deg must be finite")
         if not math.isfinite(self.anti_spin_v_yaw_thres) or self.anti_spin_v_yaw_thres <= 0.0:
             raise ValueError("anti_spin_v_yaw_thres must be positive")
         if (
@@ -86,6 +115,8 @@ class BasicAimerNode(Node):
             max_track_phase_rad=math.radians(self.max_track_phase_deg),
             anti_spin_v_yaw_thres=self.anti_spin_v_yaw_thres,
             anti_spin_max_track_angle_rad=math.radians(self.anti_spin_max_track_angle_deg),
+            stationary_center=self.stationary_center,
+            anti_spin_height_mode=self.anti_spin_height_mode,
         )
         self.minimum_forward = float(
             self.declare_parameter("minimum_forward", 0.05).value
@@ -156,6 +187,10 @@ class BasicAimerNode(Node):
         self.publisher = self.create_publisher(
             AimCommand, self.output_topic, qos_profile_sensor_data
         )
+        self.fire_window_topic = str(
+            self.declare_parameter("fire_window_topic", "/aimer/fire_window_open").value
+        )
+        self.fire_window_pub = self.create_publisher(Bool, self.fire_window_topic, 10)
         self.create_subscription(
             Target, self.input_topic, self.target_callback, qos_profile_sensor_data
         )
@@ -188,6 +223,33 @@ class BasicAimerNode(Node):
                         successful=False,
                         reason="anti_spin_max_track_angle_deg 必须在 [0, 45) 度范围内",
                     )
+            elif parameter.name == "anti_spin_fire_window_deg":
+                value = parameter.value
+                if not math.isfinite(value) or not 0.0 <= value <= 45.0:
+                    return SetParametersResult(
+                        successful=False,
+                        reason="anti_spin_fire_window_deg 必须在 [0, 45] 度范围内",
+                    )
+            elif parameter.name == "anti_spin_align_hold_deg":
+                value = parameter.value
+                if not math.isfinite(value) or value <= 0.0:
+                    return SetParametersResult(
+                        successful=False,
+                        reason="anti_spin_align_hold_deg 必须为正数",
+                    )
+            elif parameter.name == "anti_spin_height_mode":
+                if parameter.value not in ("all", "low_only", "high_only"):
+                    return SetParametersResult(
+                        successful=False,
+                        reason="anti_spin_height_mode 必须为 all、low_only 或 high_only",
+                    )
+            elif parameter.name in ("yaw_offset_deg", "pitch_offset_deg"):
+                value = parameter.value
+                if not math.isfinite(value) or abs(value) > 25.0:
+                    return SetParametersResult(
+                        successful=False,
+                        reason="准星零位补偿角必须在 [-25, 25] 度范围内",
+                    )
         return SetParametersResult(successful=True)
 
     def publish_solution(self, valid, reason, **fields):
@@ -217,6 +279,7 @@ class BasicAimerNode(Node):
         command.header.stamp = self.get_clock().now().to_msg()
         command.header.frame_id = self.aim_frame
         command.valid = False
+        self.fire_window_pub.publish(Bool(data=False))
         self.publisher.publish(command)
         self.publish_solution(False, reason)
 
@@ -297,6 +360,12 @@ class BasicAimerNode(Node):
     def target_callback(self, target: Target) -> None:
         self.prediction_time = float(self.get_parameter("prediction_time").value)
         self.projectile_speed = float(self.get_parameter("projectile_speed").value)
+        self.plate_selector.stationary_center = bool(
+            self.get_parameter("stationary_center").value
+        )
+        self.plate_selector.anti_spin_height_mode = str(
+            self.get_parameter("anti_spin_height_mode").value
+        )
         self.plate_selector.anti_spin_v_yaw_thres = float(
             self.get_parameter("anti_spin_v_yaw_thres").value
         )
@@ -325,6 +394,13 @@ class BasicAimerNode(Node):
                 else self.aim_origin(target)
             )
             stamp_s = target.header.stamp.sec + target.header.stamp.nanosec * 1e-9
+            now_s = self.get_clock().now().nanoseconds * 1e-9
+            use_lat = bool(self.get_parameter("latency_compensation").value)
+            image_age = (
+                min(0.15, now_s - stamp_s)
+                if (use_lat and stamp_s > 0.0 and 0.0 <= (now_s - stamp_s) <= 0.25)
+                else 0.0
+            )
             flight_time = 0.0
             for iteration in range(10 if self.ballistics_enabled else 1):
                 (
@@ -342,7 +418,7 @@ class BasicAimerNode(Node):
                     target.radius_1,
                     target.radius_2,
                     target.dz,
-                    self.prediction_time + flight_time,
+                    self.prediction_time + image_age + flight_time,
                     origin,
                     target.id,
                     target.header.frame_id,
@@ -392,6 +468,17 @@ class BasicAimerNode(Node):
             self.warn_throttled(f"无法生成瞄准指令（请检查 TF、目标位置或弹道参数）： {exc}")
             self.publish_invalid(str(exc))
             return
+
+        yaw += math.radians(float(self.get_parameter("yaw_offset_deg").value))
+        pitch += math.radians(float(self.get_parameter("pitch_offset_deg").value))
+        fire_window_deg = float(self.get_parameter("anti_spin_fire_window_deg").value)
+        selected_phase_rad = getattr(self.plate_selector, "last_selected_phase_rad", 0.0)
+        in_fire_window = not (
+            anti_spin_active
+            and fire_window_deg > 0.0
+            and abs(selected_phase_rad) > math.radians(fire_window_deg)
+        )
+        self.fire_window_pub.publish(Bool(data=in_fire_window))
 
         command = AimCommand()
         command.header.stamp = target.header.stamp

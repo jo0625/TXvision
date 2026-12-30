@@ -21,6 +21,7 @@ import yaml
 
 
 MOTION_MODELS = ('rotating', 'single_armor')
+HEIGHT_MODES = ('low_only', 'all', 'high_only')
 TUNING = (
     ('armor_tracker', 'tracker.temp_lost_match_distance_growth', 'TEMP_LOST 门限扩展速率 (m/s，重启生效)'),
     ('armor_tracker', 'tracker.temp_lost_max_match_distance', 'TEMP_LOST 最大关联距离 (m，重启生效)'),
@@ -32,16 +33,20 @@ TUNING = (
     ('armor_tracker', 'ekf.r_xyz_factor', 'R 位置系数（重启生效）'),
     ('armor_tracker', 'ekf.r_xyz_min', 'R 位置方差下限 (m²，重启生效)'),
     ('armor_tracker', 'ekf.r_yaw', 'R 朝向角方差 (rad²，重启生效)'),
-    ('aimer', 'prediction_time', '固定预测提前量 (s，另加弹丸飞行时间)'),
+    ('aimer', 'prediction_time', '总提前量+拨弹延迟 (s，打后沿调大/前沿调小，在线生效)'),
+    ('aimer', 'anti_spin_fire_window_deg', '点射开火相位半窗 (°，14=过板才打/0=一直连发，在线生效)'),
+    ('aimer', 'anti_spin_max_track_angle_deg', '反陀螺微跟板角窗 (°，1.5=过板微跟/0=纯锁死，在线生效)'),
     ('aimer', 'anti_spin_v_yaw_thres', '反陀螺触发角速度阈值 (rad/s，在线生效)'),
-    ('aimer', 'anti_spin_max_track_angle_deg', '反陀螺跟板角窗 (°，0=锁中心零摆头，在线生效)'),
-    ('aimer', 'projectile_speed', '弹速 (m/s)'),
+    ('aimer', 'yaw_offset_deg', '准星左右微调 (°，+往左修 / -往右修，在线生效)'),
+    ('aimer', 'pitch_offset_deg', '准星高低微调 (°，+往上抬 / -往下压，在线生效)'),
+    ('aimer', 'projectile_speed', '弹速 (m/s，在线生效)'),
 )
 SWITCHES = (
     ('start_camera', '海康相机'), ('start_detector', 'YOLO 检测'),
     ('start_tracker', 'EKF 跟踪'), ('start_aimer', '瞄准解算及角度发送'),
     ('start_motion', '速度 / 加速度波形'), ('start_rviz', 'RViz 图像 / TF / 朝向'),
     ('start_plotjuggler', 'PlotJuggler 实时波形'),
+    ('record_rosbag', '自动保存 rosbag 记录包 (runs/)'),
 )
 
 
@@ -77,12 +82,13 @@ class ExperimentConsole:
         self.config = yaml.safe_load(config.read_text(encoding='utf-8'))
         self.node = Node('experiment_console')
         self.clients = {'aimer': ParameterClient(self.node, 'aimer')}
+        self.fire_client = ParameterClient(self.node, 'fire_permission_control')
         self.pending = []
         self.process = None
         self.closing = False
         self.lines = queue.Queue()
-        window.title('自瞄实验测试 · 整车旋转 / R Q / 预测调参')
-        window.geometry('1080x920')
+        window.title('自瞄实验测试 [V4 固定底座点射防飘版] · 整车旋转 / 高低板锁层 / 预测调参')
+        window.geometry('1120x980')
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text=f'配置：{config}', wraplength=1000).pack(anchor='w')
@@ -101,7 +107,15 @@ class ExperimentConsole:
         ttk.Combobox(port_row, textvariable=self.motion_model, values=MOTION_MODELS,
                      state='readonly', width=14).pack(side='left', padx=6)
         self.rx_only = tk.BooleanVar(value=get_value(self.config, 'serial_bridge', 'receive_only'))
-        ttk.Checkbutton(port_row, text='只接收反馈', variable=self.rx_only).pack(side='left', padx=12)
+        ttk.Checkbutton(port_row, text='只接收反馈', variable=self.rx_only).pack(side='left', padx=8)
+        self.stationary_center = tk.BooleanVar(
+            value=bool(self.config['armor_tracker']['ros__parameters']['tracker'].get('stationary_center', True)))
+        ttk.Checkbutton(port_row, text='固定底座(防飘)', variable=self.stationary_center).pack(side='left', padx=6)
+        self.height_mode = tk.StringVar(
+            value=str(self.config['aimer']['ros__parameters'].get('anti_spin_height_mode', 'low_only')))
+        ttk.Label(port_row, text='高低板锁层').pack(side='left', padx=(6, 0))
+        ttk.Combobox(port_row, textvariable=self.height_mode, values=HEIGHT_MODES,
+                     state='readonly', width=10).pack(side='left', padx=4)
         group = ttk.LabelFrame(frame, text='完整测试启动节点（修改后重新启动）', padding=6)
         group.pack(fill='x')
         self.switches = {}
@@ -124,8 +138,19 @@ class ExperimentConsole:
                 ('仅串口测试', lambda: self.start(True)),
                 ('启动完整测试', lambda: self.start(False)),
                 ('停止并释放串口', self.stop),
-                ('保存 YAML', self.save), ('保存并应用提前量 / 弹速', self.apply)):
+                ('保存 YAML', self.save), ('保存并在线应用瞄准/点射参数', self.apply)):
             ttk.Button(buttons, text=text, command=command).pack(side='left', padx=4)
+        self.enable_fire = tk.BooleanVar(
+            value=bool(self.config['experiment']['ros__parameters'].get('enable_fire', True)))
+        ttk.Checkbutton(
+            buttons,
+            text='允许视觉发弹（实时生效）',
+            variable=self.enable_fire,
+            command=self.on_fire_toggle,
+        ).pack(side='left', padx=(14, 4))
+        self.fire_badge = ttk.Label(buttons, text='')
+        self.fire_badge.pack(side='left', padx=4)
+        self._update_fire_badge()
         self.status = tk.StringVar(value='等待启动；完整测试直接向串口发送解算角。仅串口测试只接收反馈。')
         self.status_label = ttk.Label(frame, textvariable=self.status, wraplength=1000)
         self.status_label.pack(fill='x', pady=8)
@@ -152,9 +177,15 @@ class ExperimentConsole:
                 raise ValueError(f'tracker.motion_model 必须为 {MOTION_MODELS} 之一')
             values = {(name, key): float(var.get()) for (name, key), var in self.entries.items()}
             for (name, key), value in values.items():
+                if key in ('yaw_offset_deg', 'pitch_offset_deg'):
+                    if not math.isfinite(value) or abs(value) > 25.0:
+                        raise ValueError(f'{key} 必须在 [-25, 25] 度范围内')
+                    continue
                 positive = key in ('ekf.r_xyz_min', 'ekf.r_yaw', 'projectile_speed', 'anti_spin_v_yaw_thres')
                 if not math.isfinite(value) or value < 0 or (positive and value == 0):
                     raise ValueError(f'{key} 必须为有限的' + ('正数' if positive else '非负数'))
+            if values['aimer', 'anti_spin_fire_window_deg'] > 45.0:
+                raise ValueError('anti_spin_fire_window_deg 必须在 [0, 45] 度范围内')
             if values['aimer', 'anti_spin_max_track_angle_deg'] >= 45.0:
                 raise ValueError('anti_spin_max_track_angle_deg 必须小于 45 度')
             if values['armor_tracker', 'tracker.temp_lost_max_match_distance'] < get_value(
@@ -168,6 +199,11 @@ class ExperimentConsole:
             if baud <= 0:
                 raise ValueError('波特率必须大于 0')
             set_value(self.config, 'armor_tracker', 'tracker.motion_model', motion_model)
+            set_value(self.config, 'armor_tracker', 'tracker.stationary_center', self.stationary_center.get())
+            if self.height_mode.get() not in HEIGHT_MODES:
+                raise ValueError(f'anti_spin_height_mode 必须为 {HEIGHT_MODES} 之一')
+            set_value(self.config, 'aimer', 'stationary_center', self.stationary_center.get())
+            set_value(self.config, 'aimer', 'anti_spin_height_mode', self.height_mode.get())
             for (name, key), value in values.items():
                 set_value(self.config, name, key, value)
             set_value(self.config, 'serial_bridge', 'port', self.port.get())
@@ -175,12 +211,36 @@ class ExperimentConsole:
             set_value(self.config, 'serial_bridge', 'receive_only', self.rx_only.get())
             for key, value in self.switches.items():
                 set_value(self.config, 'experiment', key, value.get())
+            set_value(self.config, 'experiment', 'enable_fire', bool(self.enable_fire.get()))
             self.path.write_text(yaml.safe_dump(self.config, allow_unicode=True, sort_keys=False), encoding='utf-8')
         except (ValueError, OSError) as exc:
             self.append(f'配置保存失败：{exc}')
             return False
         self.append(f'已保存配置：{self.path}')
         return True
+
+    def _update_fire_badge(self):
+        if self.enable_fire.get():
+            self.fire_badge.configure(text='[当前：允许发弹]', foreground='#2e7d32')
+        else:
+            self.fire_badge.configure(text='[当前：仅瞄准/禁发]', foreground=ERROR_COLOR)
+
+    def on_fire_toggle(self):
+        enabled = bool(self.enable_fire.get())
+        self._update_fire_badge()
+        set_value(self.config, 'experiment', 'enable_fire', enabled)
+        try:
+            self.path.write_text(yaml.safe_dump(self.config, allow_unicode=True, sort_keys=False), encoding='utf-8')
+        except OSError as exc:
+            self.append(f'发弹开关写入配置失败：{exc}')
+        if self.fire_client.services_are_ready():
+            self.pending.append((
+                'fire_permission_control',
+                self.fire_client.set_parameters_atomically([Parameter('enabled', value=enabled)]),
+            ))
+            self.append('已在线切换发弹开关：' + ('允许视觉自动发弹' if enabled else '仅瞄准，禁止发弹'))
+        else:
+            self.append('发弹开关已保存（启动测试时生效）：' + ('允许视觉自动发弹' if enabled else '仅瞄准，禁止发弹'))
 
     def apply(self):
         if not self.save():
@@ -193,6 +253,12 @@ class ExperimentConsole:
             parameters = [Parameter(key, value=float(var.get()))
                           for (node, key), var in self.entries.items() if node == name]
             self.pending.append((name, client.set_parameters_atomically(parameters)))
+        if self.fire_client.services_are_ready():
+            self.pending.append((
+                'fire_permission_control',
+                self.fire_client.set_parameters_atomically(
+                    [Parameter('enabled', value=bool(self.enable_fire.get()))]),
+            ))
 
     def start(self, serial_only):
         if self.process is not None:
